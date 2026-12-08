@@ -318,6 +318,7 @@
     let dbxCreds = loadDropboxCredentials();
     let lastSyncTime = null;
     let isSyncBusy = false;
+    let pendingPushRequest = null;
 
     // UI Navigation & Security Session State
     let role = 'user'; // 'user' | 'admin'
@@ -492,12 +493,17 @@
               archivedCycles: Array.isArray(g.archivedCycles) ? g.archivedCycles : [],
               ...g
             }));
+            const normalizedLogs = parsed.logs.map(l => ({
+              ...l,
+              updatedAt: l.updatedAt || parsed.updatedAt || '1970-01-01T00:00:00.000Z'
+            }));
             return {
               pin: '1234',
               deletedLogIds: [],
               updatedAt: null,
               ...parsed,
-              groups: normalizedGroups
+              groups: normalizedGroups,
+              logs: normalizedLogs
             };
           }
         }
@@ -507,7 +513,13 @@
       return JSON.parse(JSON.stringify(DEFAULT_STATE));
     }
 
-    // Merge remote & local states safely so concurrent entries from multiple phones never overwrite each other
+    function getComparableTimestamp(ts) {
+      if (!ts) return 0;
+      const ms = Date.parse(ts);
+      return Number.isNaN(ms) ? 0 : ms;
+    }
+
+    // Merge remote & local states safely so amendments and deletions propagate cleanly without resurrecting stale records
     function mergeFarmStates(localData, remoteData, preferLocalConfig = false) {
       const deletedSet = new Set([
         ...(Array.isArray(localData.deletedLogIds) ? localData.deletedLogIds : []),
@@ -516,13 +528,29 @@
 
       const logMap = new Map();
       (remoteData.logs || []).forEach(l => {
-        if (l && l.id && !deletedSet.has(l.id)) logMap.set(l.id, l);
+        if (l && l.id && !deletedSet.has(l.id)) {
+          logMap.set(l.id, {
+            ...l,
+            updatedAt: l.updatedAt || remoteData.updatedAt || '1970-01-01T00:00:00.000Z'
+          });
+        }
       });
+
       (localData.logs || []).forEach(l => {
         if (l && l.id && !deletedSet.has(l.id)) {
+          const localNormalized = {
+            ...l,
+            updatedAt: l.updatedAt || localData.updatedAt || '1970-01-01T00:00:00.000Z'
+          };
           const existing = logMap.get(l.id);
-          if (!existing || (l.updatedAt || '') >= (existing.updatedAt || '')) {
-            logMap.set(l.id, l);
+          if (!existing) {
+            logMap.set(l.id, localNormalized);
+          } else {
+            const localMs = getComparableTimestamp(localNormalized.updatedAt);
+            const remoteMs = getComparableTimestamp(existing.updatedAt);
+            if (localMs > remoteMs || (localMs === remoteMs && preferLocalConfig)) {
+              logMap.set(l.id, localNormalized);
+            }
           }
         }
       });
@@ -531,19 +559,20 @@
         (a, b) => new Date(b.dateTime) - new Date(a.dateTime)
       );
 
-      const useLocalMeta = preferLocalConfig || !hasCachedLocalState ? preferLocalConfig : (
-        (localData.updatedAt || '') > (remoteData.updatedAt || '')
-      );
+      const localMetaMs = getComparableTimestamp(localData.updatedAt);
+      const remoteMetaMs = getComparableTimestamp(remoteData.updatedAt);
+      const useLocalMeta = preferLocalConfig || (hasCachedLocalState && localMetaMs > remoteMetaMs);
 
       const primaryMeta = useLocalMeta ? localData : remoteData;
+      const latestMetaMs = Math.max(localMetaMs, remoteMetaMs, preferLocalConfig ? Date.now() : 0);
 
       return {
         pin: primaryMeta.pin || '1234',
         groups: Array.isArray(primaryMeta.groups) && primaryMeta.groups.length > 0 ? primaryMeta.groups : (localData.groups || []),
         houses: Array.isArray(primaryMeta.houses) ? primaryMeta.houses : (localData.houses || []),
         logs: mergedLogs,
-        deletedLogIds: Array.from(deletedSet).slice(-500),
-        updatedAt: new Date().toISOString()
+        deletedLogIds: Array.from(deletedSet).slice(-1000),
+        updatedAt: latestMetaMs > 0 ? new Date(latestMetaMs).toISOString() : new Date().toISOString()
       };
     }
 
@@ -580,7 +609,8 @@
     }
 
     async function saveAndSync(showNotification = false, customMsg = 'Synced to Dropbox (/data/mortality.json)') {
-      appState.updatedAt = new Date().toISOString();
+      const nowIso = new Date().toISOString();
+      appState.updatedAt = nowIso;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
       hasCachedLocalState = true;
       updateHeaderBadges();
@@ -592,14 +622,18 @@
         return;
       }
 
-      if (isSyncBusy) return;
+      // If a background pull or prior sync is currently in flight, queue an immediate follow-up push so local amendments/deletions are never dropped
+      if (isSyncBusy) {
+        pendingPushRequest = { showNotification, customMsg };
+        return;
+      }
       isSyncBusy = true;
       setDropboxIndicator('syncing', 'Syncing...');
 
       try {
         let token = await getActiveBearerToken(false);
 
-        // Pull-before-push merge so multi-device entries are preserved
+        // Pull-before-push merge so multi-device entries, amendments & tombstones are preserved cleanly
         let remoteData = null;
         try {
           remoteData = await downloadRemoteJson(token);
@@ -612,8 +646,13 @@
 
         if (remoteData && Array.isArray(remoteData.groups)) {
           appState = mergeFarmStates(appState, remoteData, true);
+          appState.updatedAt = new Date().toISOString();
           localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-          renderApp();
+          if (!(role === 'admin' && adminUnlocked)) {
+            renderApp();
+          } else {
+            updateHeaderBadges();
+          }
         }
 
         await uploadRemoteJson(token, appState);
@@ -626,6 +665,113 @@
         if (showNotification) showToast('Saved locally (Dropbox offline)', true);
       } finally {
         isSyncBusy = false;
+        if (pendingPushRequest) {
+          const nextReq = pendingPushRequest;
+          pendingPushRequest = null;
+          await saveAndSync(nextReq.showNotification, nextReq.customMsg);
+        }
+      }
+    }
+
+    async function pullFromDropbox(notify = false) {
+      if (!hasDropboxAuth()) {
+        if (notify) showToast('Configure Dropbox credentials first', true);
+        return;
+      }
+      if (isSyncBusy || pendingPushRequest) return;
+      isSyncBusy = true;
+      setDropboxIndicator('syncing', 'Pulling...');
+
+      try {
+        let token = await getActiveBearerToken(false);
+        let remoteData = null;
+        try {
+          remoteData = await downloadRemoteJson(token);
+        } catch (dlErr) {
+          if (String(dlErr.message).includes('401') && dbxCreds.refreshToken) {
+            token = await getActiveBearerToken(true);
+            remoteData = await downloadRemoteJson(token);
+          } else {
+            throw dlErr;
+          }
+        }
+
+        // If the user amended or deleted a record while this download was in flight, abort applying the older snapshot and let the queued push run
+        if (pendingPushRequest) {
+          return;
+        }
+
+        if (remoteData && Array.isArray(remoteData.groups)) {
+          const prevSignature = JSON.stringify({
+            logs: appState.logs,
+            deletedLogIds: appState.deletedLogIds,
+            groups: appState.groups,
+            houses: appState.houses,
+            pin: appState.pin
+          });
+
+          appState = hasCachedLocalState
+            ? mergeFarmStates(appState, remoteData, false)
+            : {
+                pin: '1234',
+                deletedLogIds: [],
+                ...remoteData,
+                logs: (remoteData.logs || []).map(l => ({
+                  ...l,
+                  updatedAt: l.updatedAt || remoteData.updatedAt || '1970-01-01T00:00:00.000Z'
+                }))
+              };
+
+          // Preserve remote updatedAt if no local changes occurred, so open devices don't claim a newer timestamp than remote
+          if (!hasCachedLocalState || getComparableTimestamp(remoteData.updatedAt) >= getComparableTimestamp(appState.updatedAt)) {
+            appState.updatedAt = remoteData.updatedAt || appState.updatedAt;
+          }
+
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+          hasCachedLocalState = true;
+          lastSyncTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          setDropboxIndicator('live', 'Dropbox Live');
+          ensureValidSelections();
+
+          const nextSignature = JSON.stringify({
+            logs: appState.logs,
+            deletedLogIds: appState.deletedLogIds,
+            groups: appState.groups,
+            houses: appState.houses,
+            pin: appState.pin
+          });
+
+          // Close amend modal if another device deleted that record while open
+          if (amendingLogId && !appState.logs.some(l => l.id === amendingLogId)) {
+            closeAmendModal();
+            showToast('This record was removed on another device', true);
+          }
+
+          // Re-render open user/summary/logs/reports views whenever remote changes arrive
+          if (notify || (prevSignature !== nextSignature && !(role === 'admin' && adminUnlocked))) {
+            renderApp();
+          } else {
+            updateHeaderBadges();
+          }
+          if (notify) showToast('Synced latest /data/mortality.json');
+        } else if (remoteData === null) {
+          // Initialize /data/mortality.json on Dropbox if not present yet
+          await uploadRemoteJson(token, appState);
+          lastSyncTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          setDropboxIndicator('live', 'Dropbox Live');
+          if (notify) showToast('Created /data/mortality.json on Dropbox');
+        }
+      } catch (err) {
+        console.warn('Dropbox pull failed:', err);
+        setDropboxIndicator('error', 'Sync Offline');
+        if (notify) showToast('Dropbox pull failed (check token/network)', true);
+      } finally {
+        isSyncBusy = false;
+        if (pendingPushRequest) {
+          const nextReq = pendingPushRequest;
+          pendingPushRequest = null;
+          await saveAndSync(nextReq.showNotification, nextReq.customMsg);
+        }
       }
     }
 
@@ -1298,10 +1444,12 @@
     async function saveAmendedLog() {
       const log = appState.logs.find(l => l.id === amendingLogId);
       if (!log) return;
+      const nowIso = new Date().toISOString();
       log.dateTime = document.getElementById('amend-datetime').value || log.dateTime;
       log.dead = Math.max(0, parseInt(document.getElementById('amend-dead').value || '0', 10));
       log.cull = Math.max(0, parseInt(document.getElementById('amend-cull').value || '0', 10));
-      log.updatedAt = new Date().toISOString();
+      log.updatedAt = nowIso;
+      appState.updatedAt = nowIso;
       closeAmendModal();
       renderApp();
       await saveAndSync(true, 'Record amended & synced to Dropbox');
@@ -1313,9 +1461,11 @@
         'PIN Required to Delete',
         'Enter security PIN to permanently remove this record',
         async () => {
+          const nowIso = new Date().toISOString();
           if (!Array.isArray(appState.deletedLogIds)) appState.deletedLogIds = [];
           if (!appState.deletedLogIds.includes(logId)) appState.deletedLogIds.push(logId);
           appState.logs = appState.logs.filter(l => l.id !== logId);
+          appState.updatedAt = nowIso;
           renderApp();
           await saveAndSync(true, 'Record deleted & synced to Dropbox');
         }
@@ -2590,7 +2740,7 @@
           if (!document.hidden && !(role === 'admin' && adminUnlocked)) {
             pullFromDropbox(false);
           }
-        }, 30000);
+        }, 12000);
       }
     });
   </script>
