@@ -326,10 +326,26 @@
       </div>
 
       <div class="space-y-3">
+        <!-- Permanent Refresh Token (Recommended) -->
+        <div class="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-extrabold uppercase tracking-wide text-emerald-900 leading-tight">
+              Permanent Refresh Token<br>(Recommended)
+            </span>
+            <span class="px-2.5 py-1 rounded-full bg-emerald-200/70 text-emerald-900 text-[10px] font-extrabold leading-tight text-center shrink-0">
+              Never<br>Expires
+            </span>
+          </div>
+          <input id="dropbox-refresh-token-input" type="password" placeholder="Refresh Token..." class="w-full px-3.5 py-2.5 rounded-xl border border-emerald-200 bg-white text-xs font-mono focus:outline-none focus:border-emerald-500" />
+          <div class="grid grid-cols-2 gap-2">
+            <input id="dropbox-app-key-input" type="text" placeholder="App Key" class="w-full px-3 py-2 rounded-xl border border-emerald-200 bg-white text-xs font-mono focus:outline-none focus:border-emerald-500" />
+            <input id="dropbox-app-secret-input" type="password" placeholder="App Secret" class="w-full px-3 py-2 rounded-xl border border-emerald-200 bg-white text-xs font-mono focus:outline-none focus:border-emerald-500" />
+          </div>
+        </div>
+
         <div>
-          <label class="block text-xs font-bold text-slate-700 mb-1">Dropbox Access Token (Bearer)</label>
+          <label class="block text-xs font-bold text-slate-700 mb-1">Direct Access Token (Optional Fallback)</label>
           <input id="dropbox-token-input" type="password" placeholder="sl.B..." class="w-full px-3.5 py-2.5 rounded-xl border border-rose-200 text-xs font-mono focus:outline-none focus:border-[#9f1239]" />
-          <p class="text-[11px] text-slate-500 mt-1">Auto-uploads & pulls <span class="font-semibold text-slate-700">/data/mortality.json</span> via Dropbox Content API v2.</p>
         </div>
 
         <div id="dropbox-last-sync" class="text-[11px] bg-rose-50/70 border border-rose-100 rounded-xl p-2.5 text-slate-600 font-medium">
@@ -345,6 +361,11 @@
           <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i> Save & Sync
         </button>
       </div>
+
+      <button type="button" onclick="copyOneTapSyncLink()" class="w-full py-3 px-4 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs shadow-md flex items-center justify-center gap-2 transition active:scale-[0.98]">
+        <i data-lucide="link" class="w-3.5 h-3.5"></i>
+        <span>Copy 1-Tap New Device Sync Link</span>
+      </button>
     </div>
   </div>
 
@@ -354,6 +375,9 @@
     // =========================================================================
     const STORAGE_KEY = 'miv_mortality_state_v2';
     const TOKEN_KEY = 'miv_dropbox_token_v2';
+    const REFRESH_TOKEN_KEY = 'miv_dropbox_refresh_token_v2';
+    const APP_KEY_STORAGE = 'miv_dropbox_app_key_v2';
+    const APP_SECRET_STORAGE = 'miv_dropbox_app_secret_v2';
     const DROPBOX_PATH = '/data/mortality.json';
 
     const DEFAULT_STATE = {
@@ -410,6 +434,9 @@
 
     let appState = loadState();
     let dropboxToken = localStorage.getItem(TOKEN_KEY) || '';
+    let dropboxRefreshToken = localStorage.getItem(REFRESH_TOKEN_KEY) || '';
+    let dropboxAppKey = localStorage.getItem(APP_KEY_STORAGE) || '';
+    let dropboxAppSecret = localStorage.getItem(APP_SECRET_STORAGE) || '';
     let lastSyncTime = null;
     let isSyncing = false;
     let pendingPushRequest = null;
@@ -488,33 +515,27 @@
     }
 
     function mergeRemoteState(remoteData) {
-      const localTs = Number(appState.updatedAt || 0);
-      const remoteTs = Number(remoteData.updatedAt || 0);
-
-      const deletedLogIds = Array.from(new Set([
+      const deletedLogs = new Set([
         ...(Array.isArray(appState.deletedLogIds) ? appState.deletedLogIds : []),
         ...(Array.isArray(remoteData.deletedLogIds) ? remoteData.deletedLogIds : [])
-      ])).slice(-1000);
-      const deletedLogSet = new Set(deletedLogIds);
-
-      const deletedWeightIds = Array.from(new Set([
+      ]);
+      const deletedWeights = new Set([
         ...(Array.isArray(appState.deletedWeightIds) ? appState.deletedWeightIds : []),
         ...(Array.isArray(remoteData.deletedWeightIds) ? remoteData.deletedWeightIds : [])
-      ])).slice(-1000);
-      const deletedWeightSet = new Set(deletedWeightIds);
+      ]);
 
-      const mergedLogs = mergeByTimestampAndTombstones(appState.logs, remoteData.logs, deletedLogSet);
-      const mergedWeights = mergeByTimestampAndTombstones(appState.weights, remoteData.weights, deletedWeightSet);
+      const remoteIsNewer = Number(remoteData.updatedAt || 0) >= Number(appState.updatedAt || 0);
+      const base = remoteIsNewer ? remoteData : appState;
 
-      const base = remoteTs >= localTs ? remoteData : appState;
       return {
-        pin: '1234',
-        ...base,
-        logs: mergedLogs,
-        weights: mergedWeights,
-        deletedLogIds,
-        deletedWeightIds,
-        updatedAt: Math.max(localTs, remoteTs)
+        pin: base.pin || '1234',
+        updatedAt: Math.max(Number(appState.updatedAt || 0), Number(remoteData.updatedAt || 0)),
+        deletedLogIds: Array.from(deletedLogs).slice(-1000),
+        deletedWeightIds: Array.from(deletedWeights).slice(-1000),
+        groups: Array.isArray(base.groups) && base.groups.length > 0 ? base.groups : appState.groups,
+        houses: Array.isArray(base.houses) ? base.houses : appState.houses,
+        logs: mergeByTimestampAndTombstones(appState.logs, remoteData.logs, deletedLogs),
+        weights: mergeByTimestampAndTombstones(appState.weights, remoteData.weights, deletedWeights)
       };
     }
 
@@ -524,7 +545,14 @@
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && Array.isArray(parsed.groups) && Array.isArray(parsed.houses) && Array.isArray(parsed.logs)) {
-            return { pin: '1234', weights: [], deletedLogIds: [], deletedWeightIds: [], updatedAt: 0, ...parsed };
+            return {
+              pin: '1234',
+              updatedAt: 0,
+              deletedLogIds: [],
+              deletedWeightIds: [],
+              weights: [],
+              ...parsed
+            };
           }
         }
       } catch (e) {
@@ -533,12 +561,57 @@
       return JSON.parse(JSON.stringify(DEFAULT_STATE));
     }
 
+    function hasDropboxCredentials() {
+      return Boolean(dropboxToken || (dropboxRefreshToken && dropboxAppKey && dropboxAppSecret));
+    }
+
+    async function refreshDropboxAccessToken() {
+      if (!dropboxRefreshToken || !dropboxAppKey || !dropboxAppSecret) return false;
+      try {
+        const body = new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: dropboxRefreshToken,
+          client_id: dropboxAppKey,
+          client_secret: dropboxAppSecret
+        });
+        const res = await fetch('https://api.dropbox.com/oauth2/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString()
+        });
+        if (!res.ok) throw new Error('Token refresh HTTP ' + res.status);
+        const data = await res.json();
+        if (data && data.access_token) {
+          dropboxToken = data.access_token;
+          localStorage.setItem(TOKEN_KEY, dropboxToken);
+          return true;
+        }
+      } catch (err) {
+        console.error('Dropbox refresh token failed:', err);
+      }
+      return false;
+    }
+
+    async function dropboxFetchWithRefresh(url, optionsFactory) {
+      if (!dropboxToken && dropboxRefreshToken && dropboxAppKey && dropboxAppSecret) {
+        await refreshDropboxAccessToken();
+      }
+      let res = await fetch(url, optionsFactory(dropboxToken));
+      if (res.status === 401 && dropboxRefreshToken && dropboxAppKey && dropboxAppSecret) {
+        const refreshed = await refreshDropboxAccessToken();
+        if (refreshed) {
+          res = await fetch(url, optionsFactory(dropboxToken));
+        }
+      }
+      return res;
+    }
+
     async function saveAndSync(showNotification = false, customMsg = 'Synced to Dropbox (/data/mortality.json)') {
       if (!appState.updatedAt) appState.updatedAt = nextTimestamp();
       localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
       updateHeaderBadges();
 
-      if (!dropboxToken) {
+      if (!hasDropboxCredentials()) {
         if (showNotification) {
           showToast(customMsg.replace('Dropbox (/data/mortality.json)', 'Local Storage'));
         }
@@ -555,13 +628,13 @@
       try {
         // Pull latest first so newer submissions from other devices are never overwritten
         try {
-          const pullRes = await fetch('https://content.dropboxapi.com/2/files/download', {
+          const pullRes = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/download', (token) => ({
             method: 'POST',
             headers: {
-              'Authorization': 'Bearer ' + dropboxToken,
+              'Authorization': 'Bearer ' + token,
               'Dropbox-API-Arg': JSON.stringify({ path: DROPBOX_PATH })
             }
-          });
+          }));
           if (pullRes.ok) {
             const remoteData = await pullRes.json();
             if (remoteData && Array.isArray(remoteData.groups)) {
@@ -573,10 +646,10 @@
           console.warn('Pre-upload pull skipped:', pullErr);
         }
 
-        const response = await fetch('https://content.dropboxapi.com/2/files/upload', {
+        const response = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/upload', (token) => ({
           method: 'POST',
           headers: {
-            'Authorization': 'Bearer ' + dropboxToken,
+            'Authorization': 'Bearer ' + token,
             'Dropbox-API-Arg': JSON.stringify({
               path: DROPBOX_PATH,
               mode: 'overwrite',
@@ -586,7 +659,7 @@
             'Content-Type': 'application/octet-stream'
           },
           body: JSON.stringify(appState, null, 2)
-        });
+        }));
 
         if (!response.ok) throw new Error('HTTP ' + response.status);
         lastSyncTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -609,21 +682,21 @@
     }
 
     async function pullFromDropbox(notify = false) {
-      if (!dropboxToken) {
-        if (notify) showToast('Enter a Dropbox token first', true);
+      if (!hasDropboxCredentials()) {
+        if (notify) showToast('Enter Dropbox credentials first', true);
         return;
       }
       if (isSyncing) return;
       isSyncing = true;
       setDropboxIndicator('syncing', 'Pulling...');
       try {
-        const res = await fetch('https://content.dropboxapi.com/2/files/download', {
+        const res = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/download', (token) => ({
           method: 'POST',
           headers: {
-            'Authorization': 'Bearer ' + dropboxToken,
+            'Authorization': 'Bearer ' + token,
             'Dropbox-API-Arg': JSON.stringify({ path: DROPBOX_PATH })
           }
-        });
+        }));
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const remoteData = await res.json();
         if (remoteData && Array.isArray(remoteData.groups)) {
@@ -637,7 +710,7 @@
         }
       } catch (err) {
         console.warn('Dropbox pull skipped/failed:', err);
-        setDropboxIndicator(dropboxToken ? 'live' : 'ready', dropboxToken ? 'Dropbox Live' : 'Dropbox Ready');
+        setDropboxIndicator(hasDropboxCredentials() ? 'live' : 'ready', hasDropboxCredentials() ? 'Dropbox Live' : 'Dropbox Ready');
         if (notify) showToast('Could not pull /data/mortality.json (will create on save)', true);
       } finally {
         isSyncing = false;
@@ -2329,12 +2402,16 @@
     // DROPBOX MODAL CONTROLS
     // =========================================================================
     function openDropboxModal() {
+      document.getElementById('dropbox-refresh-token-input').value = dropboxRefreshToken;
+      document.getElementById('dropbox-app-key-input').value = dropboxAppKey;
+      document.getElementById('dropbox-app-secret-input').value = dropboxAppSecret;
       document.getElementById('dropbox-token-input').value = dropboxToken;
       const info = document.getElementById('dropbox-last-sync');
-      info.textContent = dropboxToken
-        ? (lastSyncTime ? `Connected • Last synced at ${lastSyncTime}` : 'Token configured • Ready to sync /data/mortality.json')
+      info.textContent = hasDropboxCredentials()
+        ? (lastSyncTime ? `Connected • Last synced at ${lastSyncTime}` : 'Credentials configured • Ready to sync /data/mortality.json')
         : 'Local cache active. Enter token to enable cloud sync.';
       document.getElementById('dropbox-modal').classList.remove('hidden');
+      lucide.createIcons();
     }
 
     function closeDropboxModal() {
@@ -2342,24 +2419,98 @@
     }
 
     async function saveDropboxToken() {
+      dropboxRefreshToken = document.getElementById('dropbox-refresh-token-input').value.trim();
+      dropboxAppKey = document.getElementById('dropbox-app-key-input').value.trim();
+      dropboxAppSecret = document.getElementById('dropbox-app-secret-input').value.trim();
       dropboxToken = document.getElementById('dropbox-token-input').value.trim();
+
+      if (dropboxRefreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, dropboxRefreshToken);
+      else localStorage.removeItem(REFRESH_TOKEN_KEY);
+
+      if (dropboxAppKey) localStorage.setItem(APP_KEY_STORAGE, dropboxAppKey);
+      else localStorage.removeItem(APP_KEY_STORAGE);
+
+      if (dropboxAppSecret) localStorage.setItem(APP_SECRET_STORAGE, dropboxAppSecret);
+      else localStorage.removeItem(APP_SECRET_STORAGE);
+
       if (dropboxToken) localStorage.setItem(TOKEN_KEY, dropboxToken);
       else localStorage.removeItem(TOKEN_KEY);
+
       closeDropboxModal();
-      await saveAndSync(true, dropboxToken ? 'Dropbox connected & /data/mortality.json synced' : 'Dropbox token cleared');
+      await saveAndSync(true, hasDropboxCredentials() ? 'Dropbox connected & /data/mortality.json synced' : 'Dropbox credentials cleared');
+    }
+
+    function copyOneTapSyncLink() {
+      const rt = document.getElementById('dropbox-refresh-token-input').value.trim() || dropboxRefreshToken;
+      const ak = document.getElementById('dropbox-app-key-input').value.trim() || dropboxAppKey;
+      const as = document.getElementById('dropbox-app-secret-input').value.trim() || dropboxAppSecret;
+      const tk = document.getElementById('dropbox-token-input').value.trim() || dropboxToken;
+
+      if (!tk && !(rt && ak && as)) {
+        showToast('Enter Refresh Token + App Key/Secret or Access Token first', true);
+        return;
+      }
+
+      const params = new URLSearchParams();
+      if (rt && ak && as) {
+        params.set('dbx_rt', rt);
+        params.set('dbx_ak', ak);
+        params.set('dbx_as', as);
+      }
+      if (tk) params.set('dbx_tk', tk);
+
+      const baseUrl = window.location.href.split('#')[0].split('?')[0];
+      const syncUrl = `${baseUrl}#${params.toString()}`;
+
+      const ta = document.createElement('textarea');
+      ta.value = syncUrl;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      showToast('1-Tap New Device Sync Link copied!');
+    }
+
+    function applySyncLinkFromHash() {
+      try {
+        const hash = window.location.hash ? window.location.hash.slice(1) : '';
+        if (!hash || (!hash.includes('dbx_rt=') && !hash.includes('dbx_tk='))) return;
+        const params = new URLSearchParams(hash);
+        const rt = params.get('dbx_rt') || '';
+        const ak = params.get('dbx_ak') || '';
+        const as = params.get('dbx_as') || '';
+        const tk = params.get('dbx_tk') || '';
+        if (rt && ak && as) {
+          dropboxRefreshToken = rt;
+          dropboxAppKey = ak;
+          dropboxAppSecret = as;
+          localStorage.setItem(REFRESH_TOKEN_KEY, rt);
+          localStorage.setItem(APP_KEY_STORAGE, ak);
+          localStorage.setItem(APP_SECRET_STORAGE, as);
+        }
+        if (tk) {
+          dropboxToken = tk;
+          localStorage.setItem(TOKEN_KEY, tk);
+        }
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+        showToast('New device linked to Dropbox Sync v2!');
+      } catch (e) {
+        console.warn('Could not parse sync link hash:', e);
+      }
     }
 
     // =========================================================================
     // BOOTSTRAP
     // =========================================================================
     window.addEventListener('DOMContentLoaded', () => {
+      applySyncLinkFromHash();
       renderApp();
-      if (dropboxToken) {
+      if (hasDropboxCredentials()) {
         setDropboxIndicator('live', 'Dropbox Live');
         pullFromDropbox(false);
       }
       setInterval(() => {
-        if (dropboxToken && !document.hidden) {
+        if (hasDropboxCredentials() && !document.hidden) {
           pullFromDropbox(false);
         }
       }, 15000);
