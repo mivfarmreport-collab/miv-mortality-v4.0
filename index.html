@@ -4,6 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>MIV Mortality & Weight — Farm Operations & Automated Reports</title>
+  <!-- Android & iOS Standalone PWA Meta Tags -->
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="MIV Mortality" />
+  <meta name="theme-color" content="#881337" />
+  <link rel="icon" type="image/jpeg" href="MORTALITY ICON.jpg" />
+  <link rel="apple-touch-icon" href="MORTALITY ICON.jpg" />
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Lucide Icons CDN -->
@@ -2563,6 +2571,7 @@
     function initPwaManifestAndServiceWorker() {
       try {
         const origin = window.location.origin;
+        const iconUrl = new URL('MORTALITY ICON.jpg', window.location.href).href;
         const manifest = {
           name: 'MIV Mortality & Weight',
           short_name: 'MIV Farm',
@@ -2574,15 +2583,15 @@
           theme_color: '#881337',
           icons: [
             {
-              src: 'https://placehold.co/192x192/881337/fbbf24?text=MIV',
+              src: iconUrl,
               sizes: '192x192',
-              type: 'image/png',
+              type: 'image/jpeg',
               purpose: 'any maskable'
             },
             {
-              src: 'https://placehold.co/512x512/881337/fbbf24?text=MIV',
+              src: iconUrl,
               sizes: '512x512',
-              type: 'image/png',
+              type: 'image/jpeg',
               purpose: 'any maskable'
             }
           ]
