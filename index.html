@@ -416,32 +416,11 @@
       updatedAt: 1,
       deletedLogIds: [],
       deletedWeightIds: [],
-      groups: [
-        { id: 'grp-a', name: 'FARM A', code: 'KP', cycleNumber: 76, batchDays: 60, cycleStartDate: '2026-11-05' },
-        { id: 'grp-b', name: 'FARM B', code: 'KP', cycleNumber: 75, batchDays: 60, cycleStartDate: '2026-11-06' },
-        { id: 'grp-c', name: 'FARM C', code: 'DANGI', cycleNumber: 77, batchDays: 60, cycleStartDate: '2026-11-01' },
-        { id: 'grp-d', name: 'FARM D', code: 'GADDES', cycleNumber: 74, batchDays: 60, cycleStartDate: '2026-11-10' }
-      ],
-      houses: [
-        { id: 'h-a1', groupId: 'grp-a', number: 'H1', birdsIntake: 32000, supplier: 'CP Breeder', intakeDate: '2026-11-05' },
-        { id: 'h-a2', groupId: 'grp-a', number: 'H2', birdsIntake: 32000, supplier: 'CP Breeder', intakeDate: '2026-11-05' },
-        { id: 'h-a3', groupId: 'grp-a', number: 'H3', birdsIntake: 30500, supplier: 'Leong Hup', intakeDate: '2026-11-06' },
-        { id: 'h-a4', groupId: 'grp-a', number: 'H4', birdsIntake: 30500, supplier: 'Leong Hup', intakeDate: '2026-11-06' },
-        { id: 'h-a5', groupId: 'grp-a', number: 'H5', birdsIntake: 31000, supplier: 'CP Breeder', intakeDate: '2026-11-07' },
-        { id: 'h-a6', groupId: 'grp-a', number: 'H6', birdsIntake: 31000, supplier: 'CP Breeder', intakeDate: '2026-11-07' },
-        { id: 'h-b1', groupId: 'grp-b', number: 'H1', birdsIntake: 28000, supplier: 'Cobb Asia', intakeDate: '2026-11-06' },
-        { id: 'h-b2', groupId: 'grp-b', number: 'H2', birdsIntake: 28000, supplier: 'Cobb Asia', intakeDate: '2026-11-06' },
-        { id: 'h-b3', groupId: 'grp-b', number: 'H3', birdsIntake: 29000, supplier: 'Cobb Asia', intakeDate: '2026-11-07' },
-        { id: 'h-b4', groupId: 'grp-b', number: 'H4', birdsIntake: 29000, supplier: 'Cobb Asia', intakeDate: '2026-11-07' },
-        { id: 'h-c1', groupId: 'grp-c', number: 'H1', birdsIntake: 35000, supplier: 'Aviagen', intakeDate: '2026-11-01' },
-        { id: 'h-c2', groupId: 'grp-c', number: 'H2', birdsIntake: 35000, supplier: 'Aviagen', intakeDate: '2026-11-01' },
-        { id: 'h-c3', groupId: 'grp-c', number: 'H3', birdsIntake: 34000, supplier: 'Aviagen', intakeDate: '2026-11-02' },
-        { id: 'h-c4', groupId: 'grp-c', number: 'H4', birdsIntake: 34000, supplier: 'Aviagen', intakeDate: '2026-11-02' },
-        { id: 'h-d1', groupId: 'grp-d', number: 'H1', birdsIntake: 29500, supplier: 'Ross Breeder', intakeDate: '2026-11-10' },
-        { id: 'h-d2', groupId: 'grp-d', number: 'H2', birdsIntake: 29500, supplier: 'Ross Breeder', intakeDate: '2026-11-10' }
-      ],
+      groups: [],
+      houses: [],
       logs: [],
-      weights: []
+      weights: [],
+      archivedCycles: []
     };
 
     let appState = loadState();
@@ -455,6 +434,7 @@
     // UI Navigation & Security Session State
     let role = 'user'; // 'user' | 'admin'
     let adminUnlocked = false;
+    let deleteLogsUnlocked = false; // 1-time unlock for deleting logs until app is closed
     let activeUserTab = 'input'; // 'input' | 'weight' | 'logs' | 'summary' | 'reports'
     let activeAdminTab = 'reports'; // 'reports' | 'houses' | 'groups' | 'cycle'
 
@@ -488,9 +468,13 @@
     // Admin Sub-view State
     let reportGroupId = appState.groups[0]?.id || '';
     let reportHouseId = getHousesByGroup(reportGroupId)[0]?.id || '';
+    let reportCycleKey = 'active'; // 'active' or archived cycle id
     let adminCycleGroupId = appState.groups[0]?.id || '';
     let editingGroupId = null;
     let editingHouseId = null;
+
+    // Preserve in-progress Admin House form inputs across background auto-sync
+    let houseFormDraft = { groupId: '', number: '', birdsIntake: '', supplier: '', intakeDate: getTodayDateStr() };
 
     // Modal Callback State
     let pendingPinCallback = null;
@@ -517,6 +501,7 @@
               deletedLogIds: [],
               deletedWeightIds: [],
               weights: [],
+              archivedCycles: [],
               ...parsed
             };
           }
@@ -651,6 +636,10 @@
       });
 
       const remoteIsNewer = (remoteData.updatedAt || 0) > (appState.updatedAt || 0);
+      const archMap = new Map();
+      [...(appState.archivedCycles || []), ...(remoteData.archivedCycles || [])].forEach(c => {
+        if (c && c.id) archMap.set(c.id, c);
+      });
       return {
         pin: remoteIsNewer ? (remoteData.pin || appState.pin) : (appState.pin || remoteData.pin || '1234'),
         updatedAt: Math.max(appState.updatedAt || 0, remoteData.updatedAt || 0),
@@ -659,8 +648,16 @@
         groups: remoteIsNewer ? remoteData.groups : appState.groups,
         houses: remoteIsNewer && Array.isArray(remoteData.houses) ? remoteData.houses : appState.houses,
         logs: Array.from(logMap.values()),
-        weights: Array.from(weightMap.values())
+        weights: Array.from(weightMap.values()),
+        archivedCycles: Array.from(archMap.values())
       };
+    }
+
+    function isUserTypingInForm() {
+      const el = document.activeElement;
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     }
 
     async function saveAndSync(showNotification = false, customMsg = 'Synced to Dropbox (/data/mortality.json)') {
@@ -714,7 +711,9 @@
         if (!response.ok) throw new Error('HTTP ' + response.status);
         lastSyncTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         setDropboxIndicator('live', 'Dropbox Live');
-        renderApp();
+        if (!isUserTypingInForm()) {
+          renderApp();
+        }
         if (showNotification) showToast(customMsg);
       } catch (err) {
         console.error('Dropbox upload failed:', err);
@@ -748,7 +747,9 @@
           lastSyncTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
           setDropboxIndicator('live', 'Dropbox Live');
           ensureValidSelections();
-          renderApp();
+          if (notify || !isUserTypingInForm()) {
+            renderApp();
+          }
           if (notify) showToast('Loaded latest /data/mortality.json');
         }
       } catch (err) {
@@ -792,12 +793,30 @@
     });
     window.addEventListener('pagehide', () => {
       adminUnlocked = false;
+      deleteLogsUnlocked = false;
       role = 'user';
     });
 
     // =========================================================================
     // HELPERS & CALCULATIONS
     // =========================================================================
+    function getCycleEndDateStr(group) {
+      if (!group || !group.cycleStartDate) return '';
+      const d = new Date(group.cycleStartDate + 'T00:00:00');
+      d.setDate(d.getDate() + Math.max(1, Number(group.batchDays || 60)));
+      return d.toISOString().slice(0, 10);
+    }
+
+    function isGroupCycleEnded(group) {
+      const endDate = getCycleEndDateStr(group);
+      if (!endDate) return false;
+      return getTodayDateStr() > endDate;
+    }
+
+    function getActiveUserGroups() {
+      return appState.groups.filter(g => !isGroupCycleEnded(g));
+    }
+
     function getLocalDateTimeNow() {
       const now = new Date();
       now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
@@ -834,8 +853,9 @@
     }
 
     function ensureValidSelections() {
-      if (!getGroupById(selectedGroupId)) {
-        selectedGroupId = appState.groups[0]?.id || '';
+      const selectableGroups = (role === 'admin' && adminUnlocked) ? appState.groups : getActiveUserGroups();
+      if (!selectableGroups.some(g => g.id === selectedGroupId)) {
+        selectedGroupId = selectableGroups[0]?.id || '';
       }
       const groupHouses = getHousesByGroup(selectedGroupId);
       if (!groupHouses.some(h => h.id === selectedHouseId)) {
@@ -998,12 +1018,23 @@
     // VIEW 1: DAILY MORTALITY INPUT
     // =========================================================================
     function renderDailyInputView() {
-      const group = getGroupById(selectedGroupId) || appState.groups[0];
-      const houses = getHousesByGroup(group?.id);
+      const activeGroups = getActiveUserGroups();
+      const group = activeGroups.find(g => g.id === selectedGroupId) || activeGroups[0];
+      const houses = group ? getHousesByGroup(group.id) : [];
       const house = getHouseById(selectedHouseId) || houses[0];
       const age = house ? calculateBirdAge(house.intakeDate, formDateTime) : 0;
       const batchDays = group ? group.batchDays : 60;
       const totalToday = Number(formDead || 0) + Number(formCull || 0);
+
+      if (activeGroups.length === 0) {
+        return `
+          <div class="bg-white rounded-3xl p-8 text-center border border-rose-100 shadow-sm space-y-2">
+            <i data-lucide="calendar-x" class="w-10 h-10 text-rose-300 mx-auto"></i>
+            <h2 class="text-base font-extrabold text-slate-800">No Active Farm Cycles</h2>
+            <p class="text-xs text-slate-500">All cycles have ended or no groups have been added yet. Ask Farm Manager (Admin) to add a group or start a new cycle.</p>
+          </div>
+        `;
+      }
 
       return `
         <div class="bg-gradient-to-br from-[#9f1239] to-[#be123c] rounded-3xl p-5 text-white shadow-lg shadow-rose-950/15 relative overflow-hidden">
@@ -1024,17 +1055,21 @@
               <span class="text-xs font-extrabold text-[#9f1239]">Cycle ${group ? group.cycleNumber : '-'}</span>
             </div>
             <div class="grid grid-cols-2 gap-2.5">
-              ${appState.groups.map(g => {
+              ${activeGroups.map(g => {
                 const count = getHousesByGroup(g.id).length;
                 const active = g.id === selectedGroupId;
                 return `
                   <button type="button" onclick="handleSelectFormGroup('${g.id}')"
                     class="text-left p-3.5 rounded-2xl border-2 transition-all active:scale-[0.98] ${
-                      active ? 'bg-[#9f1239] border-[#9f1239] text-white shadow-md shadow-rose-900/20' : 'bg-white border-rose-100 hover:border-rose-300 text-slate-800'
+                      active
+                        ? 'bg-[#9f1239] border-[#9f1239] text-white shadow-md shadow-rose-900/20'
+                        : 'bg-white border-rose-100 hover:border-rose-300 text-slate-800'
                     }">
                     <div class="flex items-center justify-between gap-1">
                       <span class="font-extrabold text-[13.5px] truncate">${g.name}</span>
-                      <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold ${active ? 'bg-white/20 text-white' : 'bg-rose-50 text-[#9f1239]'}">${g.code}</span>
+                      <span class="px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                        active ? 'bg-white/20 text-white' : 'bg-rose-50 text-[#9f1239]'
+                      }">${g.code}</span>
                     </div>
                     <div class="mt-1.5 flex items-center justify-between text-[11px] font-medium ${active ? 'text-rose-100' : 'text-slate-500'}">
                       <span>${count} ${count === 1 ? 'House' : 'Houses'}</span>
@@ -1564,15 +1599,23 @@
     }
 
     function promptDeleteWeight(weightId) {
+      const doDelete = async () => {
+        appState.weights = (appState.weights || []).filter(w => w.id !== weightId);
+        if (!Array.isArray(appState.deletedWeightIds)) appState.deletedWeightIds = [];
+        appState.deletedWeightIds.push(weightId);
+        renderApp();
+        await saveAndSync(true, 'Weight record deleted & synced to Dropbox');
+      };
+      if (deleteLogsUnlocked) {
+        doDelete();
+        return;
+      }
       requestPinVerification(
         'PIN Required to Delete',
-        'Enter Admin PIN to delete this weight sampling record',
+        'Enter Admin PIN once to unlock deleting logs for this session',
         async () => {
-          appState.weights = (appState.weights || []).filter(w => w.id !== weightId);
-          if (!Array.isArray(appState.deletedWeightIds)) appState.deletedWeightIds = [];
-          appState.deletedWeightIds.push(weightId);
-          renderApp();
-          await saveAndSync(true, 'Weight record deleted & synced to Dropbox');
+          deleteLogsUnlocked = true;
+          await doDelete();
         }
       );
     }
@@ -1614,15 +1657,23 @@
     }
 
     function promptDeleteLog(logId) {
+      const doDelete = async () => {
+        appState.logs = appState.logs.filter(l => l.id !== logId);
+        if (!Array.isArray(appState.deletedLogIds)) appState.deletedLogIds = [];
+        appState.deletedLogIds.push(logId);
+        renderApp();
+        await saveAndSync(true, 'Record deleted & synced to Dropbox');
+      };
+      if (deleteLogsUnlocked) {
+        doDelete();
+        return;
+      }
       requestPinVerification(
         'PIN Required to Delete',
-        'Enter security PIN to permanently remove this record',
+        'Enter Admin PIN once to unlock deleting logs for this session',
         async () => {
-          appState.logs = appState.logs.filter(l => l.id !== logId);
-          if (!Array.isArray(appState.deletedLogIds)) appState.deletedLogIds = [];
-          appState.deletedLogIds.push(logId);
-          renderApp();
-          await saveAndSync(true, 'Record deleted & synced to Dropbox');
+          deleteLogsUnlocked = true;
+          await doDelete();
         }
       );
     }
@@ -1636,13 +1687,14 @@
     }
 
     function renderCycleSummaryView() {
-      const totalIntakeAll = appState.houses.reduce((sum, h) => sum + Number(h.birdsIntake || 0), 0);
+      const activeGroups = getActiveUserGroups();
+      const totalIntakeAll = appState.houses.filter(h => activeGroups.some(g => g.id === h.groupId)).reduce((sum, h) => sum + Number(h.birdsIntake || 0), 0);
       const totalDeadAll = appState.logs.reduce((sum, l) => sum + Number(l.dead || 0), 0);
       const totalCullAll = appState.logs.reduce((sum, l) => sum + Number(l.cull || 0), 0);
       const totalMortAll = totalDeadAll + totalCullAll;
       const overallPct = totalIntakeAll > 0 ? ((totalMortAll / totalIntakeAll) * 100).toFixed(2) : '0.00';
 
-      const groupSummaries = appState.groups.map(group => {
+      const groupSummaries = activeGroups.map(group => {
         const houses = getHousesByGroup(group.id);
         const houseIds = new Set(houses.map(h => h.id));
         const gLogs = appState.logs.filter(l => l.groupId === group.id || houseIds.has(l.houseId));
@@ -1797,10 +1849,16 @@
 
     function renderAdminReportsTab() {
       const grp = getGroupById(reportGroupId) || appState.groups[0];
-      const houses = getHousesByGroup(grp?.id);
-      const hse = getHouseById(reportHouseId) || houses[0];
+      const archivedForGroup = grp ? (appState.archivedCycles || []).filter(c => c.groupId === grp.id).sort((a, b) => (b.archivedAt || 0) - (a.archivedAt || 0)) : [];
+      const selectedArchive = reportCycleKey !== 'active' ? archivedForGroup.find(c => c.id === reportCycleKey) : null;
+      const houses = selectedArchive ? (selectedArchive.houses || []) : getHousesByGroup(grp?.id);
+      const hse = houses.find(h => h.id === reportHouseId) || houses[0];
 
-      const houseLogs = hse ? appState.logs.filter(l => l.houseId === hse.id) : [];
+      const sourceLogs = selectedArchive ? (selectedArchive.logs || []) : appState.logs;
+      const sourceWeights = selectedArchive ? (selectedArchive.weights || []) : (appState.weights || []);
+      const activeCycleLabel = grp ? `Cycle ${grp.cycleNumber} (${grp.cycleStartDate} to ${getCycleEndDateStr(grp)}) • Active` : 'Active Cycle';
+
+      const houseLogs = hse ? sourceLogs.filter(l => l.houseId === hse.id) : [];
       const dailyMap = {};
       houseLogs.forEach(l => {
         const dateKey = l.dateTime.slice(0, 10);
@@ -1820,22 +1878,32 @@
       const intake = hse ? Number(hse.birdsIntake || 0) : 0;
       const finalPct = intake > 0 ? ((runningTotal / intake) * 100).toFixed(2) : '0.00';
       const houseWeights = hse
-        ? (appState.weights || []).filter(w => w.houseId === hse.id).sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+        ? sourceWeights.filter(w => w.houseId === hse.id).sort((a, b) => (b.date || '').localeCompare(a.date || ''))
         : [];
 
       return `
         <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-4 print-area">
           <div class="flex items-center justify-between">
             <h3 class="font-extrabold text-base text-slate-900">Automated Farm Report</h3>
-            <span class="px-2.5 py-0.5 rounded-full bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">Cycle ${grp ? grp.cycleNumber : '-'}</span>
+            <span class="px-2.5 py-0.5 rounded-full bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">Cycle ${selectedArchive ? selectedArchive.cycleNumber : (grp ? grp.cycleNumber : '-')}</span>
           </div>
 
           <div class="grid grid-cols-2 gap-2.5 no-print">
             <select onchange="handleReportGroupChange(this.value)" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
-              ${appState.groups.map(g => `<option value="${g.id}" ${g.id === grp?.id ? 'selected' : ''}>${g.name} (${g.code})</option>`).join('')}
+              ${appState.groups.length === 0 ? `<option value="">No Groups</option>` : appState.groups.map(g => `<option value="${g.id}" ${g.id === grp?.id ? 'selected' : ''}>${g.name} (${g.code})</option>`).join('')}
             </select>
             <select onchange="handleReportHouseChange(this.value)" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
-              ${houses.map(h => `<option value="${h.id}" ${h.id === hse?.id ? 'selected' : ''}>${h.number} (${h.supplier})</option>`).join('')}
+              ${houses.length === 0 ? `<option value="">No Houses</option>` : houses.map(h => `<option value="${h.id}" ${h.id === hse?.id ? 'selected' : ''}>${h.number} (${h.supplier})</option>`).join('')}
+            </select>
+          </div>
+
+          <div class="no-print">
+            <label class="block text-[10.5px] font-bold text-slate-500 mb-1">Select Cycle</label>
+            <select onchange="reportCycleKey = this.value; renderApp();" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
+              <option value="active" ${reportCycleKey === 'active' ? 'selected' : ''}>${activeCycleLabel}</option>
+              ${archivedForGroup.map(c => `
+                <option value="${c.id}" ${reportCycleKey === c.id ? 'selected' : ''}>Cycle ${c.cycleNumber} (${c.cycleStartDate} to ${c.cycleEndDate}) • Archived</option>
+              `).join('')}
             </select>
           </div>
 
@@ -1924,6 +1992,7 @@
 
     function handleReportGroupChange(gid) {
       reportGroupId = gid;
+      reportCycleKey = 'active';
       reportHouseId = getHousesByGroup(gid)[0]?.id || '';
       renderApp();
     }
@@ -1987,32 +2056,55 @@
 
     function renderAdminHousesTab() {
       const editH = editingHouseId ? getHouseById(editingHouseId) : null;
+      const gVal = editH ? editH.groupId : (houseFormDraft.groupId || selectedGroupId || appState.groups[0]?.id || '');
+      const numVal = editH ? editH.number : (houseFormDraft.number || '');
+      const intVal = editH ? editH.birdsIntake : (houseFormDraft.birdsIntake || '');
+      const supVal = editH ? editH.supplier : (houseFormDraft.supplier || '');
+      const dtVal = editH ? editH.intakeDate : (houseFormDraft.intakeDate || getTodayDateStr());
       return `
         <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3.5">
           <h3 class="font-extrabold text-base text-slate-900">${editH ? 'Update House Details' : 'Add New House'}</h3>
           <div class="grid grid-cols-2 gap-2.5">
-            <select id="house-form-group" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
-              ${appState.groups.map(g => `<option value="${g.id}" ${(editH ? editH.groupId : selectedGroupId) === g.id ? 'selected' : ''}>${g.name}</option>`).join('')}
+            <select id="house-form-group" onchange="houseFormDraft.groupId = this.value" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
+              ${appState.groups.length === 0 ? `<option value="">Add a Group first</option>` : appState.groups.map(g => `<option value="${g.id}" ${gVal === g.id ? 'selected' : ''}>${g.name}</option>`).join('')}
             </select>
-            <input id="house-form-number" type="text" placeholder="e.g. H7" value="${editH ? editH.number : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+            <input id="house-form-number" type="text" placeholder="e.g. H7" value="${numVal}" oninput="houseFormDraft.number = this.value" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
           <div class="grid grid-cols-2 gap-2.5">
-            <input id="house-form-intake" type="number" min="0" placeholder="30000" value="${editH ? editH.birdsIntake : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-            <input id="house-form-supplier" type="text" placeholder="Supplier" value="${editH ? editH.supplier : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+            <input id="house-form-intake" type="number" min="0" placeholder="30000" value="${intVal}" oninput="houseFormDraft.birdsIntake = this.value" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+            <input id="house-form-supplier" type="text" placeholder="Supplier" value="${supVal}" oninput="houseFormDraft.supplier = this.value" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
-          <input id="house-form-date" type="date" value="${editH ? editH.intakeDate : getTodayDateStr()}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+          <input id="house-form-date" type="date" value="${dtVal}" oninput="houseFormDraft.intakeDate = this.value" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           <div class="flex gap-2">
-            ${editH ? `<button type="button" onclick="editingHouseId = null; renderApp();" class="px-4 py-3 rounded-2xl border border-slate-200 text-xs font-bold">Cancel</button>` : ''}
+            ${editH ? `<button type="button" onclick="editingHouseId = null; houseFormDraft = { groupId: '', number: '', birdsIntake: '', supplier: '', intakeDate: getTodayDateStr() }; renderApp();" class="px-4 py-3 rounded-2xl border border-slate-200 text-xs font-bold">Cancel</button>` : ''}
             <button type="button" onclick="saveHouseForm()" class="flex-1 py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs">${editH ? 'Update House' : 'Add House'}</button>
           </div>
         </div>
         <div class="space-y-2">
-          ${appState.houses.map(h => {
+          ${appState.houses.length === 0 ? `<div class="bg-white rounded-2xl p-4 text-center text-xs text-slate-400 border border-rose-100">No houses configured yet.</div>` : appState.houses.map(h => {
             const g = getGroupById(h.groupId);
-            return `<div class="bg-white rounded-2xl p-3 border border-rose-100 flex items-center justify-between text-xs"><div><strong class="text-[#9f1239]">${g ? g.name : ''} • ${h.number}</strong> (${Number(h.birdsIntake).toLocaleString()} birds)</div><button type="button" onclick="editingHouseId='${h.id}'; renderApp();" class="px-3 py-1 rounded-lg bg-rose-50 text-[#9f1239] font-bold">Edit</button></div>`;
+            return `
+              <div class="bg-white rounded-2xl p-3 border border-rose-100 flex items-center justify-between gap-2 text-xs">
+                <div>
+                  <div><strong class="text-[#9f1239]">${g ? g.name : ''} • ${h.number}</strong> (${Number(h.birdsIntake).toLocaleString()} birds)</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">Supplier: ${h.supplier || '-'} • Intake: ${h.intakeDate || '-'}</div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button type="button" onclick="editingHouseId='${h.id}'; renderApp();" class="px-2.5 py-1 rounded-lg bg-rose-50 text-[#9f1239] font-bold">Edit</button>
+                  <button type="button" onclick="deleteAdminHouse('${h.id}')" class="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 font-bold">Delete</button>
+                </div>
+              </div>
+            `;
           }).join('')}
         </div>
       `;
+    }
+
+    async function deleteAdminHouse(houseId) {
+      appState.houses = appState.houses.filter(h => h.id !== houseId);
+      if (editingHouseId === houseId) editingHouseId = null;
+      renderApp();
+      await saveAndSync(true, 'House deleted & synced to Dropbox');
     }
 
     async function saveHouseForm() {
@@ -2021,6 +2113,7 @@
       const birdsIntake = Math.max(0, parseInt(document.getElementById('house-form-intake').value || '0', 10));
       const supplier = document.getElementById('house-form-supplier').value.trim() || 'Standard Supplier';
       const intakeDate = document.getElementById('house-form-date').value || getTodayDateStr();
+      if (!groupId) { showToast('Add a Farm Group first', true); return; }
       if (!number) { showToast('Enter a House Number', true); return; }
       if (editingHouseId) {
         const h = getHouseById(editingHouseId);
@@ -2029,6 +2122,7 @@
       } else {
         appState.houses.push({ id: 'h-' + Date.now(), groupId, number, birdsIntake, supplier, intakeDate });
       }
+      houseFormDraft = { groupId, number: '', birdsIntake: '', supplier: '', intakeDate: getTodayDateStr() };
       renderApp();
       await saveAndSync(true, 'House saved & synced to Dropbox');
     }
@@ -2045,9 +2139,25 @@
           <button type="button" onclick="saveGroupForm()" class="w-full py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs">${editG ? 'Update Group' : 'Add Group'}</button>
         </div>
         <div class="space-y-2">
-          ${appState.groups.map(g => `<div class="bg-white rounded-2xl p-3 border border-rose-100 flex items-center justify-between text-xs"><strong>${g.name} (${g.code})</strong><button type="button" onclick="editingGroupId='${g.id}'; renderApp();" class="px-3 py-1 rounded-lg bg-rose-50 text-[#9f1239] font-bold">Edit</button></div>`).join('')}
+          ${appState.groups.length === 0 ? `<div class="bg-white rounded-2xl p-4 text-center text-xs text-slate-400 border border-rose-100">No farm groups added yet.</div>` : appState.groups.map(g => `
+            <div class="bg-white rounded-2xl p-3 border border-rose-100 flex items-center justify-between gap-2 text-xs">
+              <strong>${g.name} (${g.code})</strong>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" onclick="editingGroupId='${g.id}'; renderApp();" class="px-2.5 py-1 rounded-lg bg-rose-50 text-[#9f1239] font-bold">Edit</button>
+                <button type="button" onclick="deleteAdminGroup('${g.id}')" class="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 font-bold">Delete</button>
+              </div>
+            </div>
+          `).join('')}
         </div>
       `;
+    }
+
+    async function deleteAdminGroup(groupId) {
+      appState.groups = appState.groups.filter(g => g.id !== groupId);
+      appState.houses = appState.houses.filter(h => h.groupId !== groupId);
+      if (editingGroupId === groupId) editingGroupId = null;
+      renderApp();
+      await saveAndSync(true, 'Group deleted & synced to Dropbox');
     }
 
     async function saveGroupForm() {
@@ -2067,9 +2177,30 @@
 
     function renderAdminCycleAndPinTab() {
       const targetGroup = getGroupById(adminCycleGroupId) || appState.groups[0];
+      if (!targetGroup) {
+        return `
+          <div class="bg-white rounded-3xl p-6 border border-rose-100 text-center text-xs text-slate-500">
+            Add a Farm Group first in the <strong>Groups</strong> tab to manage cycles.
+          </div>
+          <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3">
+            <h3 class="font-extrabold text-base text-slate-900">PIN Security Settings</h3>
+            <input id="pin-current-input" type="password" placeholder="Current PIN" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-bold" />
+            <div class="grid grid-cols-2 gap-2">
+              <input id="pin-new-input" type="password" placeholder="New PIN" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-bold" />
+              <input id="pin-confirm-input" type="password" placeholder="Confirm PIN" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-bold" />
+            </div>
+            <button type="button" onclick="updateSecurityPin()" class="w-full py-3 rounded-2xl bg-slate-900 text-white font-extrabold text-xs">Update Security PIN</button>
+          </div>
+        `;
+      }
+      const endDate = getCycleEndDateStr(targetGroup);
+      const isEnded = isGroupCycleEnded(targetGroup);
       return `
         <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3">
-          <h3 class="font-extrabold text-base text-slate-900">Cycle Settings by Group</h3>
+          <div class="flex items-center justify-between">
+            <h3 class="font-extrabold text-base text-slate-900">Cycle Settings by Group</h3>
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${isEnded ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-800'}">${isEnded ? 'Ended (Hidden on User)' : 'Active'}</span>
+          </div>
           <select onchange="adminCycleGroupId = this.value; renderApp();" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold">
             ${appState.groups.map(g => `<option value="${g.id}" ${g.id === targetGroup?.id ? 'selected' : ''}>${g.name} — Cycle ${g.cycleNumber}</option>`).join('')}
           </select>
@@ -2078,7 +2209,9 @@
             <input id="cycle-days-input" type="number" min="1" value="${targetGroup.batchDays}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
           <input id="cycle-date-input" type="date" value="${targetGroup.cycleStartDate}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+          <p class="text-[11px] text-slate-500">Cycle End Date: <strong class="text-slate-800">${endDate}</strong></p>
           <button type="button" onclick="saveGroupCycleSettings()" class="w-full py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs">Save Cycle Settings & Sync</button>
+          <button type="button" onclick="createNewCycleForGroup('${targetGroup.id}')" class="w-full py-3 rounded-2xl bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-xs">Create New Cycle (Archive Current & Start Fresh)</button>
         </div>
 
         <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3">
@@ -2091,6 +2224,41 @@
           <button type="button" onclick="updateSecurityPin()" class="w-full py-3 rounded-2xl bg-slate-900 text-white font-extrabold text-xs">Update Security PIN</button>
         </div>
       `;
+    }
+
+    async function createNewCycleForGroup(groupId) {
+      const grp = getGroupById(groupId);
+      if (!grp) return;
+      const gHouses = getHousesByGroup(grp.id);
+      const houseIdSet = new Set(gHouses.map(h => h.id));
+      const gLogs = appState.logs.filter(l => l.groupId === grp.id || houseIdSet.has(l.houseId));
+      const gWeights = (appState.weights || []).filter(w => w.groupId === grp.id || houseIdSet.has(w.houseId));
+
+      if (!Array.isArray(appState.archivedCycles)) appState.archivedCycles = [];
+      appState.archivedCycles.push({
+        id: 'arch-' + Date.now(),
+        groupId: grp.id,
+        groupName: grp.name,
+        cycleNumber: grp.cycleNumber,
+        batchDays: grp.batchDays,
+        cycleStartDate: grp.cycleStartDate,
+        cycleEndDate: getCycleEndDateStr(grp),
+        houses: JSON.parse(JSON.stringify(gHouses)),
+        logs: JSON.parse(JSON.stringify(gLogs)),
+        weights: JSON.parse(JSON.stringify(gWeights)),
+        archivedAt: Date.now()
+      });
+
+      // Remove archived logs & weights from active lists
+      appState.logs = appState.logs.filter(l => !(l.groupId === grp.id || houseIdSet.has(l.houseId)));
+      appState.weights = (appState.weights || []).filter(w => !(w.groupId === grp.id || houseIdSet.has(w.houseId)));
+
+      // Advance cycle number & start fresh today
+      grp.cycleNumber = Number(grp.cycleNumber || 0) + 1;
+      grp.cycleStartDate = getTodayDateStr();
+      reportCycleKey = 'active';
+      renderApp();
+      await saveAndSync(true, `Archived previous cycle & started Cycle ${grp.cycleNumber} for ${grp.name}`);
     }
 
     async function saveGroupCycleSettings() {
