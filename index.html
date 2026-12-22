@@ -10,6 +10,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="MIV Mortality" />
   <meta name="theme-color" content="#881337" />
+  <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/jpeg" href="MORTALITY ICON.jpg" />
   <link rel="apple-touch-icon" href="MORTALITY ICON.jpg" />
   <!-- Tailwind CSS CDN -->
@@ -379,6 +380,28 @@
 
   <script>
     // =========================================================================
+    // PWA MANIFEST & SERVICE WORKER (REAL FILES FOR CHROME INSTALLABILITY)
+    // =========================================================================
+    let deferredInstallPrompt = null;
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+    });
+
+    function initPwaManifestAndServiceWorker() {
+      try {
+        if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+          navigator.serviceWorker.register('./sw.js', { scope: './' }).catch((err) => {
+            console.warn('Service worker registration failed (ensure sw.js is next to index.html):', err);
+          });
+        }
+      } catch (err) {
+        console.warn('PWA init skipped:', err);
+      }
+    }
+
+    // =========================================================================
     // STATE & DEFAULT FARM CONFIGURATION
     // =========================================================================
     const STORAGE_KEY = 'miv_mortality_state_v2';
@@ -390,7 +413,7 @@
 
     const DEFAULT_STATE = {
       pin: '1234',
-      updatedAt: 0,
+      updatedAt: 1,
       deletedLogIds: [],
       deletedWeightIds: [],
       groups: [
@@ -425,19 +448,7 @@
         { id: 'log-5', groupId: 'grp-a', houseId: 'h-a2', dateTime: '2026-11-16T08:10', dead: 15, cull: 4, updatedAt: 1 },
         { id: 'log-6', groupId: 'grp-b', houseId: 'h-b1', dateTime: '2026-11-17T08:20', dead: 24, cull: 7, updatedAt: 1 }
       ],
-      weights: [
-        {
-          id: 'wt-1',
-          groupId: 'grp-a',
-          houseId: 'h-a1',
-          date: '2026-11-12',
-          dayAge: 7,
-          updatedAt: 1,
-          cooling: { jantan: '0.195', betina: '0.180' },
-          center: { mix: '0.185', jantan: '0.192', betina: '0.178' },
-          fan: { jantan: '0.190', betina: '0.176' }
-        }
-      ]
+      weights: []
     };
 
     let appState = loadState();
@@ -447,7 +458,6 @@
     let dropboxAppSecret = localStorage.getItem(APP_SECRET_STORAGE) || '';
     let lastSyncTime = null;
     let isSyncing = false;
-    let pendingPushRequest = null;
 
     // UI Navigation & Security Session State
     let role = 'user'; // 'user' | 'admin'
@@ -455,38 +465,34 @@
     let activeUserTab = 'input'; // 'input' | 'weight' | 'logs' | 'summary' | 'reports'
     let activeAdminTab = 'reports'; // 'reports' | 'houses' | 'groups' | 'cycle'
 
-    // Mortality Form State
+    // Form Selection State
     let selectedGroupId = appState.groups[0]?.id || '';
     let selectedHouseId = getHousesByGroup(selectedGroupId)[0]?.id || '';
     let formDateTime = getLocalDateTimeNow();
     let formDead = 0;
     let formCull = 0;
 
-    // Weight Sampling Form State
-    let weightGroupId = appState.groups[0]?.id || '';
-    let weightHouseId = getHousesByGroup(weightGroupId)[0]?.id || '';
-    let weightDayAgePreset = '7'; // '7' | '14' | '21' | '28' | '35' | 'custom'
-    let weightCustomDay = '';
+    // Weight Sampling Input State
+    let weightDate = getTodayDateStr();
+    let weightDayAge = '7';
     let weightInputs = {
-      cooling: { jantan: '', betina: '' },
+      cooling: { mix: '', jantan: '', betina: '' },
       center: { mix: '', jantan: '', betina: '' },
-      fan: { jantan: '', betina: '' }
+      fan: { mix: '', jantan: '', betina: '' }
     };
 
-    // Weight Calculator Tool State
+    // Weight Average Calculator Tool State
     let calcGrossWeight = '';
     let calcBakulWeight = '';
     let calcBirdCount = '';
     let calcTargetZone = 'cooling';
     let calcTargetSex = 'jantan';
 
-    // Logs Filter State
+    // Logs & Summary Filter State
     let logFilterGroupId = 'all';
-
-    // Cycle Summary Filter State
     let summaryFilterGroupId = 'all';
 
-    // Reports & Admin Sub-view State
+    // Admin Sub-view State
     let reportGroupId = appState.groups[0]?.id || '';
     let reportHouseId = getHousesByGroup(reportGroupId)[0]?.id || '';
     let adminCycleGroupId = appState.groups[0]?.id || '';
@@ -499,52 +505,11 @@
     let amendingWeightId = null;
 
     // =========================================================================
-    // PERSISTENCE & DROPBOX CONTENT API V2 (/data/mortality.json)
+    // PERSISTENCE, TIMESTAMPS & DROPBOX CONTENT API V2 (/data/mortality.json)
     // =========================================================================
     function nextTimestamp() {
       const now = Date.now();
-      return Math.max(now, Number(appState?.updatedAt || 0) + 1);
-    }
-
-    function mergeByTimestampAndTombstones(localList, remoteList, deletedIdsSet) {
-      const map = new Map();
-      const ingest = (item) => {
-        if (!item || !item.id || deletedIdsSet.has(item.id)) return;
-        const existing = map.get(item.id);
-        const itemTs = Number(item.updatedAt || 0);
-        const existingTs = Number(existing?.updatedAt || 0);
-        if (!existing || itemTs >= existingTs) {
-          map.set(item.id, item);
-        }
-      };
-      (Array.isArray(localList) ? localList : []).forEach(ingest);
-      (Array.isArray(remoteList) ? remoteList : []).forEach(ingest);
-      return Array.from(map.values());
-    }
-
-    function mergeRemoteState(remoteData) {
-      const deletedLogs = new Set([
-        ...(Array.isArray(appState.deletedLogIds) ? appState.deletedLogIds : []),
-        ...(Array.isArray(remoteData.deletedLogIds) ? remoteData.deletedLogIds : [])
-      ]);
-      const deletedWeights = new Set([
-        ...(Array.isArray(appState.deletedWeightIds) ? appState.deletedWeightIds : []),
-        ...(Array.isArray(remoteData.deletedWeightIds) ? remoteData.deletedWeightIds : [])
-      ]);
-
-      const remoteIsNewer = Number(remoteData.updatedAt || 0) >= Number(appState.updatedAt || 0);
-      const base = remoteIsNewer ? remoteData : appState;
-
-      return {
-        pin: base.pin || '1234',
-        updatedAt: Math.max(Number(appState.updatedAt || 0), Number(remoteData.updatedAt || 0)),
-        deletedLogIds: Array.from(deletedLogs).slice(-1000),
-        deletedWeightIds: Array.from(deletedWeights).slice(-1000),
-        groups: Array.isArray(base.groups) && base.groups.length > 0 ? base.groups : appState.groups,
-        houses: Array.isArray(base.houses) ? base.houses : appState.houses,
-        logs: mergeByTimestampAndTombstones(appState.logs, remoteData.logs, deletedLogs),
-        weights: mergeByTimestampAndTombstones(appState.weights, remoteData.weights, deletedWeights)
-      };
+      return Math.max(now, (appState.updatedAt || 0) + 1);
     }
 
     function loadState() {
@@ -555,7 +520,7 @@
           if (parsed && Array.isArray(parsed.groups) && Array.isArray(parsed.houses) && Array.isArray(parsed.logs)) {
             return {
               pin: '1234',
-              updatedAt: 0,
+              updatedAt: 1,
               deletedLogIds: [],
               deletedWeightIds: [],
               weights: [],
@@ -570,7 +535,53 @@
     }
 
     function hasDropboxCredentials() {
-      return Boolean(dropboxToken || (dropboxRefreshToken && dropboxAppKey && dropboxAppSecret));
+      return Boolean((dropboxRefreshToken && dropboxAppKey && dropboxAppSecret) || dropboxToken);
+    }
+
+    function applySyncLinkFromHash() {
+      const hash = window.location.hash || '';
+      if (!hash.includes('dbx_')) return;
+      try {
+        const params = new URLSearchParams(hash.replace(/^#/, ''));
+        const rt = params.get('dbx_rt');
+        const ak = params.get('dbx_ak');
+        const as = params.get('dbx_as');
+        const tk = params.get('dbx_tk');
+        if (rt && ak && as) {
+          dropboxRefreshToken = rt;
+          dropboxAppKey = ak;
+          dropboxAppSecret = as;
+          localStorage.setItem(REFRESH_TOKEN_KEY, rt);
+          localStorage.setItem(APP_KEY_STORAGE, ak);
+          localStorage.setItem(APP_SECRET_STORAGE, as);
+          showToast('1-Tap Sync Link imported! Connecting to Dropbox...');
+        }
+        if (tk) {
+          dropboxToken = tk;
+          localStorage.setItem(TOKEN_KEY, tk);
+        }
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch (e) {
+        console.warn('Could not parse sync link hash:', e);
+      }
+    }
+
+    function copyOneTapSyncLink() {
+      const base = window.location.origin + window.location.pathname;
+      const params = new URLSearchParams();
+      if (dropboxRefreshToken && dropboxAppKey && dropboxAppSecret) {
+        params.set('dbx_rt', dropboxRefreshToken);
+        params.set('dbx_ak', dropboxAppKey);
+        params.set('dbx_as', dropboxAppSecret);
+      } else if (dropboxToken) {
+        params.set('dbx_tk', dropboxToken);
+      } else {
+        showToast('Save a Refresh Token or Access Token first', true);
+        return;
+      }
+      const link = `${base}#${params.toString()}`;
+      navigator.clipboard?.writeText(link);
+      showToast('1-Tap New Device Sync Link copied!');
     }
 
     async function refreshDropboxAccessToken() {
@@ -585,17 +596,17 @@
         const res = await fetch('https://api.dropbox.com/oauth2/token', {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: body.toString()
+          body
         });
-        if (!res.ok) throw new Error('Token refresh HTTP ' + res.status);
+        if (!res.ok) throw new Error('OAuth2 refresh HTTP ' + res.status);
         const data = await res.json();
-        if (data && data.access_token) {
+        if (data.access_token) {
           dropboxToken = data.access_token;
           localStorage.setItem(TOKEN_KEY, dropboxToken);
           return true;
         }
       } catch (err) {
-        console.error('Dropbox refresh token failed:', err);
+        console.error('Dropbox token refresh failed:', err);
       }
       return false;
     }
@@ -614,8 +625,53 @@
       return res;
     }
 
+    function mergeRemoteState(remoteData) {
+      if (!remoteData || !Array.isArray(remoteData.groups)) return appState;
+
+      const deletedLogIds = Array.from(new Set([
+        ...(appState.deletedLogIds || []),
+        ...(remoteData.deletedLogIds || [])
+      ]));
+      const deletedWeightIds = Array.from(new Set([
+        ...(appState.deletedWeightIds || []),
+        ...(remoteData.deletedWeightIds || [])
+      ]));
+      const deletedLogSet = new Set(deletedLogIds);
+      const deletedWeightSet = new Set(deletedWeightIds);
+
+      const logMap = new Map();
+      [...(appState.logs || []), ...(remoteData.logs || [])].forEach(item => {
+        if (!item || !item.id || deletedLogSet.has(item.id)) return;
+        const existing = logMap.get(item.id);
+        if (!existing || (item.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          logMap.set(item.id, item);
+        }
+      });
+
+      const weightMap = new Map();
+      [...(appState.weights || []), ...(remoteData.weights || [])].forEach(item => {
+        if (!item || !item.id || deletedWeightSet.has(item.id)) return;
+        const existing = weightMap.get(item.id);
+        if (!existing || (item.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          weightMap.set(item.id, item);
+        }
+      });
+
+      const remoteIsNewer = (remoteData.updatedAt || 0) > (appState.updatedAt || 0);
+      return {
+        pin: remoteIsNewer ? (remoteData.pin || appState.pin) : (appState.pin || remoteData.pin || '1234'),
+        updatedAt: Math.max(appState.updatedAt || 0, remoteData.updatedAt || 0),
+        deletedLogIds,
+        deletedWeightIds,
+        groups: remoteIsNewer ? remoteData.groups : appState.groups,
+        houses: remoteIsNewer && Array.isArray(remoteData.houses) ? remoteData.houses : appState.houses,
+        logs: Array.from(logMap.values()),
+        weights: Array.from(weightMap.values())
+      };
+    }
+
     async function saveAndSync(showNotification = false, customMsg = 'Synced to Dropbox (/data/mortality.json)') {
-      if (!appState.updatedAt) appState.updatedAt = nextTimestamp();
+      appState.updatedAt = nextTimestamp();
       localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
       updateHeaderBadges();
 
@@ -626,38 +682,31 @@
         return;
       }
 
-      if (isSyncing) {
-        pendingPushRequest = { showNotification, customMsg };
-        return;
-      }
-
       isSyncing = true;
       setDropboxIndicator('syncing', 'Syncing...');
       try {
-        // Pull latest first so newer submissions from other devices are never overwritten
+        // Pull latest first to merge any newer entries from other devices
         try {
-          const pullRes = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/download', (token) => ({
+          const pullRes = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/download', (tok) => ({
             method: 'POST',
             headers: {
-              'Authorization': 'Bearer ' + token,
+              'Authorization': 'Bearer ' + tok,
               'Dropbox-API-Arg': JSON.stringify({ path: DROPBOX_PATH })
             }
           }));
           if (pullRes.ok) {
             const remoteData = await pullRes.json();
-            if (remoteData && Array.isArray(remoteData.groups)) {
-              appState = mergeRemoteState(remoteData);
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-            }
+            appState = mergeRemoteState(remoteData);
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
           }
         } catch (pullErr) {
           console.warn('Pre-upload pull skipped:', pullErr);
         }
 
-        const response = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/upload', (token) => ({
+        const response = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/upload', (tok) => ({
           method: 'POST',
           headers: {
-            'Authorization': 'Bearer ' + token,
+            'Authorization': 'Bearer ' + tok,
             'Dropbox-API-Arg': JSON.stringify({
               path: DROPBOX_PATH,
               mode: 'overwrite',
@@ -672,7 +721,6 @@
         if (!response.ok) throw new Error('HTTP ' + response.status);
         lastSyncTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         setDropboxIndicator('live', 'Dropbox Live');
-        ensureValidSelections();
         renderApp();
         if (showNotification) showToast(customMsg);
       } catch (err) {
@@ -681,27 +729,21 @@
         if (showNotification) showToast('Saved locally (Dropbox offline)', true);
       } finally {
         isSyncing = false;
-        if (pendingPushRequest) {
-          const next = pendingPushRequest;
-          pendingPushRequest = null;
-          saveAndSync(next.showNotification, next.customMsg);
-        }
       }
     }
 
     async function pullFromDropbox(notify = false) {
-      if (!hasDropboxCredentials()) {
-        if (notify) showToast('Enter Dropbox credentials first', true);
+      if (!hasDropboxCredentials() || isSyncing) {
+        if (notify && !hasDropboxCredentials()) showToast('Enter Dropbox credentials first', true);
         return;
       }
-      if (isSyncing) return;
       isSyncing = true;
       setDropboxIndicator('syncing', 'Pulling...');
       try {
-        const res = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/download', (token) => ({
+        const res = await dropboxFetchWithRefresh('https://content.dropboxapi.com/2/files/download', (tok) => ({
           method: 'POST',
           headers: {
-            'Authorization': 'Bearer ' + token,
+            'Authorization': 'Bearer ' + tok,
             'Dropbox-API-Arg': JSON.stringify({ path: DROPBOX_PATH })
           }
         }));
@@ -722,11 +764,6 @@
         if (notify) showToast('Could not pull /data/mortality.json (will create on save)', true);
       } finally {
         isSyncing = false;
-        if (pendingPushRequest) {
-          const next = pendingPushRequest;
-          pendingPushRequest = null;
-          saveAndSync(next.showNotification, next.customMsg);
-        }
       }
     }
 
@@ -800,8 +837,7 @@
 
     function formatWeight3(val) {
       const num = parseFloat(val);
-      if (isNaN(num) || num < 0) return '';
-      return num.toFixed(3);
+      return Number.isNaN(num) || num <= 0 ? '' : num.toFixed(3);
     }
 
     function ensureValidSelections() {
@@ -811,13 +847,6 @@
       const groupHouses = getHousesByGroup(selectedGroupId);
       if (!groupHouses.some(h => h.id === selectedHouseId)) {
         selectedHouseId = groupHouses[0]?.id || '';
-      }
-      if (!getGroupById(weightGroupId)) {
-        weightGroupId = appState.groups[0]?.id || '';
-      }
-      const weightHouses = getHousesByGroup(weightGroupId);
-      if (!weightHouses.some(h => h.id === weightHouseId)) {
-        weightHouseId = weightHouses[0]?.id || '';
       }
       if (!getGroupById(reportGroupId)) {
         reportGroupId = appState.groups[0]?.id || '';
@@ -888,6 +917,7 @@
         renderApp();
         return;
       }
+
       if (targetRole === 'admin') {
         if (role === 'admin' && adminUnlocked) return;
         requestPinVerification(
@@ -927,9 +957,7 @@
         subtitle.textContent = `${appState.groups.length} Groups • ${currentGroup.name} Cycle ${currentGroup.cycleNumber} (${currentGroup.batchDays}-Day Batch)`;
       }
       const badge = document.getElementById('log-count-badge');
-      if (badge) {
-        badge.textContent = (appState.logs?.length || 0) + (appState.weights?.length || 0);
-      }
+      if (badge) badge.textContent = appState.logs.length + (appState.weights || []).length;
     }
 
     // =========================================================================
@@ -966,15 +994,15 @@
         if (activeUserTab === 'input') main.innerHTML = renderDailyInputView();
         else if (activeUserTab === 'weight') main.innerHTML = renderWeightInputView();
         else if (activeUserTab === 'logs') main.innerHTML = renderMyLogsView();
-        else if (activeUserTab === 'reports') main.innerHTML = renderAdminReportsTab(false);
-        else main.innerHTML = renderCycleSummaryView();
+        else if (activeUserTab === 'summary') main.innerHTML = renderCycleSummaryView();
+        else main.innerHTML = renderReportsView();
       }
 
       lucide.createIcons();
     }
 
     // =========================================================================
-    // VIEW 1: DAILY INPUT (USER)
+    // VIEW 1: DAILY MORTALITY INPUT
     // =========================================================================
     function renderDailyInputView() {
       const group = getGroupById(selectedGroupId) || appState.groups[0];
@@ -1067,8 +1095,7 @@
                 <span class="block text-[11px] font-extrabold uppercase tracking-wider text-[#9f1239] mb-2">Total Dead</span>
                 <div class="flex items-center justify-between gap-1">
                   <button type="button" onclick="adjustCounter('dead', -1)" class="w-9 h-9 rounded-xl bg-white border border-rose-200 text-[#9f1239] font-black text-lg flex items-center justify-center active:scale-90">-</button>
-                  <input type="number" min="0" value="${formDead}" oninput="setCounter('dead', this.value)"
-                    class="w-14 text-center text-xl font-black text-slate-900 bg-transparent focus:outline-none" />
+                  <input type="number" min="0" value="${formDead}" oninput="setCounter('dead', this.value)" class="w-14 text-center text-xl font-black text-slate-900 bg-transparent focus:outline-none" />
                   <button type="button" onclick="adjustCounter('dead', 1)" class="w-9 h-9 rounded-xl bg-[#9f1239] text-white font-black text-lg flex items-center justify-center active:scale-90">+</button>
                 </div>
               </div>
@@ -1076,8 +1103,7 @@
                 <span class="block text-[11px] font-extrabold uppercase tracking-wider text-amber-700 mb-2">Total Cull</span>
                 <div class="flex items-center justify-between gap-1">
                   <button type="button" onclick="adjustCounter('cull', -1)" class="w-9 h-9 rounded-xl bg-white border border-rose-200 text-[#9f1239] font-black text-lg flex items-center justify-center active:scale-90">-</button>
-                  <input type="number" min="0" value="${formCull}" oninput="setCounter('cull', this.value)"
-                    class="w-14 text-center text-xl font-black text-slate-900 bg-transparent focus:outline-none" />
+                  <input type="number" min="0" value="${formCull}" oninput="setCounter('cull', this.value)" class="w-14 text-center text-xl font-black text-slate-900 bg-transparent focus:outline-none" />
                   <button type="button" onclick="adjustCounter('cull', 1)" class="w-9 h-9 rounded-xl bg-[#9f1239] text-white font-black text-lg flex items-center justify-center active:scale-90">+</button>
                 </div>
               </div>
@@ -1102,13 +1128,25 @@
       selectedHouseId = getHousesByGroup(groupId)[0]?.id || '';
       renderApp();
     }
-    function handleSelectFormHouse(houseId) { selectedHouseId = houseId; renderApp(); }
-    function handleDateTimeChange(val) { if (val) { formDateTime = val; renderApp(); } }
+
+    function handleSelectFormHouse(houseId) {
+      selectedHouseId = houseId;
+      renderApp();
+    }
+
+    function handleDateTimeChange(val) {
+      if (val) {
+        formDateTime = val;
+        renderApp();
+      }
+    }
+
     function adjustCounter(field, delta) {
       if (field === 'dead') formDead = Math.max(0, Number(formDead || 0) + delta);
       if (field === 'cull') formCull = Math.max(0, Number(formCull || 0) + delta);
       renderApp();
     }
+
     function setCounter(field, val) {
       const num = Math.max(0, parseInt(val || '0', 10) || 0);
       if (field === 'dead') formDead = num;
@@ -1121,17 +1159,16 @@
         showToast('Please select a valid Farm Group and House', true);
         return;
       }
-      const nowTs = nextTimestamp();
-      appState.logs.unshift({
+      const newLog = {
         id: 'log-' + Date.now(),
         groupId: selectedGroupId,
         houseId: selectedHouseId,
         dateTime: formDateTime,
         dead: Math.max(0, parseInt(formDead || '0', 10)),
         cull: Math.max(0, parseInt(formCull || '0', 10)),
-        updatedAt: nowTs
-      });
-      appState.updatedAt = nowTs;
+        updatedAt: nextTimestamp()
+      };
+      appState.logs.unshift(newLog);
       formDead = 0;
       formCull = 0;
       formDateTime = getLocalDateTimeNow();
@@ -1140,7 +1177,7 @@
     }
 
     // =========================================================================
-    // VIEW 1B: WEIGHT SAMPLING (USER)
+    // VIEW 2: WEIGHT SAMPLING PAGE (WITH CALCULATOR TOOL)
     // =========================================================================
     function handleWeightZoneInput(zone, sex, val) {
       if (!weightInputs[zone]) return;
@@ -1151,8 +1188,8 @@
       const gross = parseFloat(calcGrossWeight);
       const bakul = parseFloat(calcBakulWeight || '0');
       const birds = parseFloat(calcBirdCount);
-      if (isNaN(gross) || isNaN(birds) || birds <= 0) return '0.000';
-      const netWeight = Math.max(0, gross - (isNaN(bakul) ? 0 : bakul));
+      if (Number.isNaN(gross) || Number.isNaN(birds) || birds <= 0) return '0.000';
+      const netWeight = Math.max(0, gross - (Number.isNaN(bakul) ? 0 : bakul));
       return (netWeight / birds).toFixed(3);
     }
 
@@ -1161,14 +1198,19 @@
       if (outEl) outEl.textContent = `${computeCalculatedAverageWeight()} kg`;
     }
 
+    function handleCalcTargetZoneChange(zone) {
+      calcTargetZone = zone;
+      if (zone !== 'center' && calcTargetSex === 'mix') {
+        calcTargetSex = 'jantan';
+      }
+      renderApp();
+    }
+
     function applyCalculatedAverageWeight() {
       const avg = computeCalculatedAverageWeight();
       if (avg === '0.000') {
         showToast('Enter Gross Weight and Number of Birds first', true);
         return;
-      }
-      if (calcTargetZone !== 'center' && calcTargetSex === 'mix') {
-        calcTargetSex = 'jantan';
       }
       weightInputs[calcTargetZone][calcTargetSex] = avg;
       renderApp();
@@ -1178,187 +1220,149 @@
     }
 
     function renderWeightInputView() {
-      const group = getGroupById(weightGroupId) || appState.groups[0];
+      const group = getGroupById(selectedGroupId) || appState.groups[0];
       const houses = getHousesByGroup(group?.id);
-      const house = getHouseById(weightHouseId) || houses[0];
-      const today = getTodayDateStr();
-      const currentAge = house ? calculateBirdAge(house.intakeDate, today) : 0;
-
-      const zones = [
-        { key: 'cooling', title: 'Cooling', badge: 'bg-sky-100 text-sky-800', fields: ['jantan', 'betina'] },
-        { key: 'center', title: 'Center', badge: 'bg-amber-100 text-amber-800', fields: ['mix', 'jantan', 'betina'] },
-        { key: 'fan', title: 'Fan', badge: 'bg-emerald-100 text-emerald-800', fields: ['jantan', 'betina'] }
-      ];
+      const house = getHouseById(selectedHouseId) || houses[0];
 
       return `
-        <div class="bg-gradient-to-br from-[#9f1239] to-[#be123c] rounded-3xl p-5 text-white shadow-lg shadow-rose-950/15">
-          <div class="flex items-center justify-between gap-2 mb-2">
-            <span class="px-3 py-1 rounded-full bg-black/25 border border-white/15 text-[11px] font-extrabold tracking-wide uppercase">
-              ${group ? group.name : 'NO GROUP'} • ${house ? house.number : '-'}
+        <div class="bg-gradient-to-br from-[#9f1239] to-[#be123c] rounded-3xl p-5 text-white shadow-lg">
+          <div class="flex items-center justify-between mb-2">
+            <span class="px-3 py-1 rounded-full bg-black/25 border border-white/15 text-[11px] font-extrabold uppercase">
+              ${group ? group.name : ''} • ${house ? house.number : ''}
             </span>
-            <span class="text-xs font-bold text-rose-100">${today}</span>
+            <span class="text-xs font-bold text-rose-100">${weightDate}</span>
           </div>
-          <h2 class="text-xl font-extrabold tracking-tight leading-snug">Weight Sampling</h2>
-          <p class="text-xs text-rose-100/90 mt-1">Record average bird weight (kg, 3 decimals) by zone</p>
+          <h2 class="text-xl font-extrabold tracking-tight">Bird Weight Sampling</h2>
+          <p class="text-xs text-rose-100/90 mt-1">Record average live weight (kg) by house zone</p>
         </div>
 
         <div class="bg-white rounded-3xl p-4 shadow-sm border border-rose-100 space-y-5">
-          <!-- 1. Date (Auto) -->
+          <!-- 1. Group -->
           <div>
-            <label class="block text-[13px] font-extrabold text-slate-800 mb-1.5">1. Date (Auto)</label>
-            <input type="text" readonly value="${today}"
-              class="w-full px-4 py-2.5 rounded-2xl border border-rose-100 bg-rose-50/50 text-xs font-extrabold text-slate-700" />
-          </div>
-
-          <!-- 2. Select Farm Group -->
-          <div>
-            <div class="flex items-center justify-between mb-2">
-              <label class="text-[13px] font-extrabold text-slate-800">2. Select Farm Group <span class="text-rose-600">*</span></label>
-              <span class="text-xs font-extrabold text-[#9f1239]">Cycle ${group ? group.cycleNumber : '-'}</span>
-            </div>
+            <label class="block text-[13px] font-extrabold text-slate-800 mb-2">1. Select Farm Group *</label>
             <div class="grid grid-cols-2 gap-2">
               ${appState.groups.map(g => {
-                const active = g.id === weightGroupId;
-                return `
-                  <button type="button" onclick="weightGroupId='${g.id}'; weightHouseId=getHousesByGroup('${g.id}')[0]?.id||''; renderApp();"
-                    class="text-left p-3 rounded-2xl border-2 transition-all active:scale-[0.98] ${
-                      active ? 'bg-[#9f1239] border-[#9f1239] text-white shadow-sm' : 'bg-white border-rose-100 text-slate-800'
-                    }">
-                    <span class="font-extrabold text-xs block truncate">${g.name}</span>
-                    <span class="text-[10px] ${active ? 'text-rose-100' : 'text-slate-500'}">${g.code} • C${g.cycleNumber}</span>
-                  </button>
-                `;
+                const active = g.id === selectedGroupId;
+                return `<button type="button" onclick="handleSelectFormGroup('${g.id}')" class="p-3 rounded-2xl border-2 text-left text-xs font-extrabold ${active ? 'bg-[#9f1239] border-[#9f1239] text-white' : 'bg-white border-rose-100 text-slate-800'}">${g.name} <span class="opacity-75">(${g.code})</span></button>`;
               }).join('')}
             </div>
           </div>
 
-          <!-- 3. Select House Pill (display Age:) -->
+          <!-- 2. House -->
           <div>
-            <label class="block text-[13px] font-extrabold text-slate-800 mb-2">3. Select House <span class="text-rose-600">*</span></label>
+            <label class="block text-[13px] font-extrabold text-slate-800 mb-2">2. Select House No *</label>
             <div class="flex flex-wrap gap-2">
               ${houses.map(h => {
-                const active = h.id === weightHouseId;
-                const hAge = calculateBirdAge(h.intakeDate, today);
-                return `
-                  <button type="button" onclick="weightHouseId='${h.id}'; renderApp();"
-                    class="px-3.5 py-2 rounded-full border-2 text-xs font-extrabold transition ${
-                      active ? 'bg-[#9f1239] border-[#9f1239] text-white' : 'bg-rose-50/50 border-rose-100 text-slate-700'
-                    }">
-                    ${h.number} <span class="text-[10px] opacity-85 ml-1">Age: D${hAge}</span>
-                  </button>
-                `;
+                const active = h.id === selectedHouseId;
+                return `<button type="button" onclick="handleSelectFormHouse('${h.id}')" class="px-4 py-2 rounded-full border-2 text-xs font-extrabold ${active ? 'bg-[#9f1239] border-[#9f1239] text-white' : 'bg-rose-50/50 border-rose-100 text-slate-700'}">${h.number}</button>`;
               }).join('')}
             </div>
-            ${house ? `<p class="text-[11px] font-bold text-[#9f1239] mt-2">Selected House Age: Day ${currentAge}</p>` : ''}
           </div>
 
-          <!-- 4. Select Days / Age Pill -->
-          <div>
-            <label class="block text-[13px] font-extrabold text-slate-800 mb-2">4. Select Days / Age <span class="text-rose-600">*</span></label>
-            <div class="flex flex-wrap gap-2">
-              ${['7', '14', '21', '28', '35'].map(d => {
-                const active = weightDayAgePreset === d;
-                return `
-                  <button type="button" onclick="weightDayAgePreset='${d}'; renderApp();"
-                    class="px-3.5 py-2 rounded-full border-2 text-xs font-extrabold transition ${
-                      active ? 'bg-[#9f1239] border-[#9f1239] text-white' : 'bg-rose-50/50 border-rose-100 text-slate-700'
-                    }">${d} Days</button>
-                `;
-              }).join('')}
-              <button type="button" onclick="weightDayAgePreset='custom'; renderApp();"
-                class="px-3.5 py-2 rounded-full border-2 text-xs font-extrabold transition ${
-                  weightDayAgePreset === 'custom' ? 'bg-[#9f1239] border-[#9f1239] text-white' : 'bg-rose-50/50 border-rose-100 text-slate-700'
-                }">Specific Days</button>
+          <!-- 3 & 4. Date and Day Age -->
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-[13px] font-extrabold text-slate-800 mb-1.5">3. Date *</label>
+              <input type="date" value="${weightDate}" onchange="weightDate = this.value" class="w-full px-3 py-2.5 rounded-2xl border-2 border-rose-100 text-xs font-bold" />
             </div>
-            ${weightDayAgePreset === 'custom' ? `
-              <input type="number" min="1" placeholder="Key in Specific Days (e.g., 18)" value="${weightCustomDay}"
-                oninput="weightCustomDay=this.value"
-                class="mt-2.5 w-full px-4 py-2.5 rounded-xl border-2 border-rose-200 text-xs font-extrabold focus:outline-none focus:border-[#9f1239]" />
-            ` : ''}
+            <div>
+              <label class="block text-[13px] font-extrabold text-slate-800 mb-1.5">4. Days / Age *</label>
+              <input type="number" min="1" value="${weightDayAge}" oninput="weightDayAge = this.value" placeholder="7" class="w-full px-3 py-2.5 rounded-2xl border-2 border-rose-100 text-xs font-extrabold" />
+            </div>
           </div>
 
           <!-- 5. Input Average Weight (kg) -->
           <div class="space-y-3">
             <div class="flex items-center justify-between">
               <label class="text-[13px] font-extrabold text-slate-800">5. Input Average Weight (kg)</label>
-              <span class="text-[10.5px] font-bold text-slate-500">3 decimals • e.g. 1.245</span>
+              <span class="text-[10.5px] font-bold text-[#9f1239]">3 decimals • e.g. 1.245</span>
             </div>
 
-            ${zones.map(z => `
-              <div class="p-3 rounded-2xl border border-rose-100 bg-rose-50/30 space-y-2">
+            ${[
+              { key: 'cooling', title: 'Cooling', badge: 'bg-sky-100 text-sky-800', showMix: false },
+              { key: 'center', title: 'Center', badge: 'bg-amber-100 text-amber-800', showMix: true },
+              { key: 'fan', title: 'Fan', badge: 'bg-emerald-100 text-emerald-800', showMix: false }
+            ].map(z => `
+              <div class="p-3.5 rounded-2xl border border-rose-100 bg-rose-50/30 space-y-2.5">
                 <div class="flex items-center justify-between">
-                  <span class="px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold ${z.badge}">${z.title}</span>
-                  <span class="text-[10px] font-bold text-slate-400">Unit: kg (0.000)</span>
+                  <span class="px-2.5 py-0.5 rounded-md text-[11px] font-extrabold ${z.badge}">${z.title}</span>
+                  <span class="text-[10px] font-semibold text-slate-400">Unit: kg (0.000)</span>
                 </div>
-                <div class="grid ${z.fields.length === 2 ? 'grid-cols-2' : 'grid-cols-3'} gap-2">
-                  ${z.fields.map(sex => `
+                <div class="grid ${z.showMix ? 'grid-cols-3' : 'grid-cols-2'} gap-2">
+                  ${z.showMix ? `
                     <div>
-                      <label class="block text-[10px] font-bold text-slate-600 mb-1 capitalize">${sex} (kg)</label>
-                      <input type="number" step="0.001" min="0" placeholder="0.000"
-                        value="${weightInputs[z.key][sex] || ''}"
-                        oninput="handleWeightZoneInput('${z.key}','${sex}',this.value)"
+                      <label class="block text-[10px] font-bold text-slate-600 mb-1">Mix (kg)</label>
+                      <input type="number" step="0.001" placeholder="0.000" value="${weightInputs[z.key].mix}" oninput="handleWeightZoneInput('${z.key}', 'mix', this.value)"
                         class="w-full px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-extrabold text-slate-900 focus:outline-none focus:border-[#9f1239]" />
                     </div>
-                  `).join('')}
+                  ` : ''}
+                  <div>
+                    <label class="block text-[10px] font-bold text-slate-600 mb-1">Jantan (kg)</label>
+                    <input type="number" step="0.001" placeholder="0.000" value="${weightInputs[z.key].jantan}" oninput="handleWeightZoneInput('${z.key}', 'jantan', this.value)"
+                      class="w-full px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-extrabold text-slate-900 focus:outline-none focus:border-[#9f1239]" />
+                  </div>
+                  <div>
+                    <label class="block text-[10px] font-bold text-slate-600 mb-1">Betina (kg)</label>
+                    <input type="number" step="0.001" placeholder="0.000" value="${weightInputs[z.key].betina}" oninput="handleWeightZoneInput('${z.key}', 'betina', this.value)"
+                      class="w-full px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-extrabold text-slate-900 focus:outline-none focus:border-[#9f1239]" />
+                  </div>
                 </div>
               </div>
             `).join('')}
           </div>
 
           <!-- 6. Calculator Tool -->
-          <div class="p-3.5 rounded-2xl border border-rose-200 bg-rose-50/50 space-y-2.5">
+          <div class="p-4 rounded-2xl border-2 border-rose-200/80 bg-rose-50/40 space-y-3">
             <div class="flex items-center justify-between">
-              <span class="text-[13px] font-extrabold text-slate-800">6. Calculator Tool</span>
-              <span class="text-[10px] font-bold text-[#9f1239]">Avg Weight</span>
+              <div class="flex items-center gap-1.5">
+                <i data-lucide="calculator" class="w-4 h-4 text-[#9f1239]"></i>
+                <label class="text-[13px] font-extrabold text-slate-800">6. Calculator Tool</label>
+              </div>
+              <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-rose-100 text-[#9f1239]">Avg Weight</span>
             </div>
-            <p class="text-[10.5px] text-slate-500 font-medium">(Gross Weight − Bakul Weight) ÷ Number of Birds = Average Weight (kg)</p>
+            <p class="text-[11px] font-medium text-slate-500">(Gross Weight − Bakul Weight) ÷ Number of Birds = Average Weight (kg)</p>
 
             <div class="grid grid-cols-3 gap-2">
               <div>
-                <label class="block text-[10px] font-bold text-slate-600 mb-0.5">Gross (kg)</label>
-                <input type="number" step="0.001" placeholder="0.000" value="${calcGrossWeight}"
-                  oninput="calcGrossWeight=this.value; updateWeightCalculatorResult();"
-                  class="w-full px-2 py-1.5 rounded-xl border border-rose-200 bg-white text-xs font-bold" />
+                <label class="block text-[10px] font-bold text-slate-600 mb-1">Gross (kg)</label>
+                <input type="number" step="0.001" placeholder="0.000" value="${calcGrossWeight}" oninput="calcGrossWeight = this.value; updateWeightCalculatorResult();"
+                  class="w-full px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-extrabold" />
               </div>
               <div>
-                <label class="block text-[10px] font-bold text-slate-600 mb-0.5">Bakul (kg)</label>
-                <input type="number" step="0.001" placeholder="0.000" value="${calcBakulWeight}"
-                  oninput="calcBakulWeight=this.value; updateWeightCalculatorResult();"
-                  class="w-full px-2 py-1.5 rounded-xl border border-rose-200 bg-white text-xs font-bold" />
+                <label class="block text-[10px] font-bold text-slate-600 mb-1">Bakul (kg)</label>
+                <input type="number" step="0.001" placeholder="0.000" value="${calcBakulWeight}" oninput="calcBakulWeight = this.value; updateWeightCalculatorResult();"
+                  class="w-full px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-extrabold" />
               </div>
               <div>
-                <label class="block text-[10px] font-bold text-slate-600 mb-0.5">No. of Birds</label>
-                <input type="number" min="1" placeholder="0" value="${calcBirdCount}"
-                  oninput="calcBirdCount=this.value; updateWeightCalculatorResult();"
-                  class="w-full px-2 py-1.5 rounded-xl border border-rose-200 bg-white text-xs font-bold" />
+                <label class="block text-[10px] font-bold text-slate-600 mb-1">No. of Birds</label>
+                <input type="number" min="1" placeholder="0" value="${calcBirdCount}" oninput="calcBirdCount = this.value; updateWeightCalculatorResult();"
+                  class="w-full px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-extrabold" />
               </div>
             </div>
 
-            <div class="flex items-center justify-between gap-2 bg-white border border-rose-100 rounded-xl px-3 py-2">
-              <span class="text-[11px] font-bold text-slate-600">Average Weight</span>
-              <span id="weight-calc-output" class="text-sm font-black text-[#9f1239]">${computeCalculatedAverageWeight()} kg</span>
+            <div class="p-3 rounded-xl bg-white border border-rose-200 flex items-center justify-between">
+              <span class="text-xs font-bold text-slate-600">Average Weight</span>
+              <span id="weight-calc-output" class="text-base font-black text-[#881337]">${computeCalculatedAverageWeight()} kg</span>
             </div>
 
-            <div class="grid grid-cols-3 gap-2">
-              <select onchange="calcTargetZone=this.value; if(this.value!=='center' && calcTargetSex==='mix'){calcTargetSex='jantan';} renderApp();" class="px-2 py-2 rounded-xl border border-rose-200 bg-white text-[11px] font-bold">
+            <div class="flex items-center gap-2">
+              <select onchange="handleCalcTargetZoneChange(this.value)" class="flex-1 px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-bold">
                 <option value="cooling" ${calcTargetZone === 'cooling' ? 'selected' : ''}>Cooling</option>
                 <option value="center" ${calcTargetZone === 'center' ? 'selected' : ''}>Center</option>
                 <option value="fan" ${calcTargetZone === 'fan' ? 'selected' : ''}>Fan</option>
               </select>
-              <select onchange="calcTargetSex=this.value" class="px-2 py-2 rounded-xl border border-rose-200 bg-white text-[11px] font-bold">
+              <select onchange="calcTargetSex = this.value" class="flex-1 px-2.5 py-2 rounded-xl border border-rose-200 bg-white text-xs font-bold">
                 ${calcTargetZone === 'center' ? `<option value="mix" ${calcTargetSex === 'mix' ? 'selected' : ''}>Mix</option>` : ''}
                 <option value="jantan" ${calcTargetSex === 'jantan' ? 'selected' : ''}>Jantan</option>
                 <option value="betina" ${calcTargetSex === 'betina' ? 'selected' : ''}>Betina</option>
               </select>
-              <button type="button" onclick="applyCalculatedAverageWeight()" class="py-2 rounded-xl bg-[#9f1239] text-white text-[11px] font-extrabold shadow-xs">
-                Use Result
-              </button>
+              <button type="button" onclick="applyCalculatedAverageWeight()" class="px-3.5 py-2 rounded-xl bg-[#9f1239] text-white text-xs font-extrabold shrink-0">Use Result</button>
             </div>
           </div>
 
           <button type="button" onclick="submitWeightEntry()"
-            class="w-full py-4 rounded-2xl bg-gradient-to-r from-[#9f1239] to-[#be123c] hover:from-[#881337] hover:to-[#9f1239] text-white font-extrabold text-[15px] shadow-lg shadow-rose-900/25 flex items-center justify-center gap-2 transition active:scale-[0.98]">
-            <i data-lucide="save" class="w-4 h-4"></i>
+            class="w-full py-4 rounded-2xl bg-gradient-to-r from-[#9f1239] to-[#be123c] hover:from-[#881337] hover:to-[#9f1239] text-white font-extrabold text-[15px] shadow-lg flex items-center justify-center gap-2 transition active:scale-[0.98]">
+            <i data-lucide="scale" class="w-4 h-4"></i>
             <span>Submit Weight Sampling</span>
           </button>
         </div>
@@ -1366,50 +1370,30 @@
     }
 
     async function submitWeightEntry() {
-      if (!weightGroupId || !weightHouseId) {
+      if (!selectedGroupId || !selectedHouseId) {
         showToast('Please select a valid Farm Group and House', true);
         return;
       }
-      const dayNum = weightDayAgePreset === 'custom'
-        ? Math.max(1, parseInt(weightCustomDay || '0', 10) || 1)
-        : parseInt(weightDayAgePreset, 10);
-
-      if (!Array.isArray(appState.weights)) appState.weights = [];
-      const nowTs = nextTimestamp();
-      appState.weights.unshift({
-        id: 'wt-' + Date.now(),
-        groupId: weightGroupId,
-        houseId: weightHouseId,
-        date: getTodayDateStr(),
-        dayAge: dayNum,
-        updatedAt: nowTs,
-        cooling: {
-          jantan: formatWeight3(weightInputs.cooling.jantan),
-          betina: formatWeight3(weightInputs.cooling.betina)
-        },
-        center: {
-          mix: formatWeight3(weightInputs.center.mix),
-          jantan: formatWeight3(weightInputs.center.jantan),
-          betina: formatWeight3(weightInputs.center.betina)
-        },
-        fan: {
-          jantan: formatWeight3(weightInputs.fan.jantan),
-          betina: formatWeight3(weightInputs.fan.betina)
-        }
-      });
-      appState.updatedAt = nowTs;
-
-      weightInputs = {
-        cooling: { jantan: '', betina: '' },
-        center: { mix: '', jantan: '', betina: '' },
-        fan: { jantan: '', betina: '' }
+      const record = {
+        id: 'w-' + Date.now(),
+        groupId: selectedGroupId,
+        houseId: selectedHouseId,
+        date: weightDate || getTodayDateStr(),
+        dayAge: Math.max(1, parseInt(weightDayAge || '7', 10)),
+        cooling: { mix: '', jantan: formatWeight3(weightInputs.cooling.jantan), betina: formatWeight3(weightInputs.cooling.betina) },
+        center: { mix: formatWeight3(weightInputs.center.mix), jantan: formatWeight3(weightInputs.center.jantan), betina: formatWeight3(weightInputs.center.betina) },
+        fan: { mix: '', jantan: formatWeight3(weightInputs.fan.jantan), betina: formatWeight3(weightInputs.fan.betina) },
+        updatedAt: nextTimestamp()
       };
+      if (!Array.isArray(appState.weights)) appState.weights = [];
+      appState.weights.unshift(record);
+      weightInputs = { cooling: { mix: '', jantan: '', betina: '' }, center: { mix: '', jantan: '', betina: '' }, fan: { mix: '', jantan: '', betina: '' } };
       renderApp();
       await saveAndSync(true, 'Weight sampling saved & synced to Dropbox');
     }
 
     // =========================================================================
-    // VIEW 2: MORTALITY & WEIGHT ACTIVITY LOGS
+    // VIEW 3: MORTALITY & WEIGHT ACTIVITY LOGS
     // =========================================================================
     function renderMyLogsView() {
       const filteredLogs = appState.logs
@@ -1424,77 +1408,51 @@
         <div class="flex items-center justify-between">
           <div>
             <h2 class="text-lg font-extrabold text-slate-900">Mortality & Weight Activity Logs</h2>
-            <p class="text-xs text-slate-500">Weight amend has no PIN • Mortality amend/delete & Weight delete require PIN</p>
+            <p class="text-xs text-slate-500">Weight amend is direct; Delete & Mortality require PIN</p>
           </div>
-          <span class="px-3 py-1 rounded-full bg-rose-100 text-[#9f1239] text-xs font-extrabold shrink-0">
+          <span class="px-3 py-1 rounded-full bg-rose-100 text-[#9f1239] text-xs font-extrabold">
             ${filteredLogs.length + filteredWeights.length} Total
           </span>
         </div>
 
-        <!-- Group Filter Pills -->
         <div class="flex gap-2 overflow-x-auto no-scrollbar pb-1">
-          <button type="button" onclick="setLogFilter('all')" class="px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 transition ${
-            logFilterGroupId === 'all' ? 'bg-[#9f1239] text-white' : 'bg-white text-slate-600 border border-rose-100'
-          }">All Groups</button>
+          <button type="button" onclick="setLogFilter('all')" class="px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 ${logFilterGroupId === 'all' ? 'bg-[#9f1239] text-white' : 'bg-white text-slate-600 border border-rose-100'}">All Groups</button>
           ${appState.groups.map(g => `
-            <button type="button" onclick="setLogFilter('${g.id}')" class="px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 transition ${
-              logFilterGroupId === g.id ? 'bg-[#9f1239] text-white' : 'bg-white text-slate-600 border border-rose-100'
-            }">${g.name}</button>
+            <button type="button" onclick="setLogFilter('${g.id}')" class="px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 ${logFilterGroupId === g.id ? 'bg-[#9f1239] text-white' : 'bg-white text-slate-600 border border-rose-100'}">${g.name}</button>
           `).join('')}
         </div>
 
-        <!-- Weight Sampling Logs Section -->
+        <!-- Weight Sampling Logs -->
         <div class="space-y-2.5">
           <div class="flex items-center justify-between px-1">
-            <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-700">Weight Sampling Logs (${filteredWeights.length})</h3>
+            <h3 class="font-extrabold text-sm text-slate-900">Weight Sampling Logs (${filteredWeights.length})</h3>
             <span class="text-[10.5px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">Amend: No PIN</span>
           </div>
+
           ${filteredWeights.length === 0 ? `
-            <div class="bg-white rounded-2xl p-5 text-center border border-rose-100">
-              <p class="text-xs font-bold text-slate-600">No weight sampling records found</p>
-            </div>
+            <div class="bg-white rounded-2xl p-5 text-center border border-rose-100 text-xs text-slate-400">No weight sampling records yet.</div>
           ` : filteredWeights.map(w => {
             const grp = getGroupById(w.groupId);
             const hse = getHouseById(w.houseId);
             return `
               <div class="bg-white rounded-2xl p-4 border border-rose-100 shadow-2xs space-y-2.5">
-                <div class="flex items-start justify-between gap-2">
-                  <div>
-                    <div class="flex items-center gap-2">
-                      <span class="px-2.5 py-0.5 rounded-lg bg-sky-100 text-sky-900 text-[11px] font-extrabold">
-                        ${grp ? grp.name : 'Unknown'} • ${hse ? hse.number : '?'}
-                      </span>
-                      <span class="text-[11px] font-bold text-slate-500">Day ${w.dayAge}</span>
-                    </div>
-                    <p class="text-xs font-semibold text-slate-500 mt-1">${w.date}</p>
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="px-2.5 py-0.5 rounded-lg bg-sky-100 text-sky-900 text-[11px] font-extrabold">${grp ? grp.name : ''} • ${hse ? hse.number : ''}</span>
+                    <span class="text-[11px] font-bold text-slate-500">Day ${w.dayAge}</span>
                   </div>
-                  <span class="text-[10px] font-extrabold uppercase text-[#9f1239] bg-rose-50 px-2 py-0.5 rounded-md">kg</span>
+                  <span class="text-xs font-semibold text-slate-500">${w.date}</span>
                 </div>
-
                 <div class="grid grid-cols-3 gap-1.5 text-[10.5px]">
-                  <div class="bg-sky-50/70 p-2 rounded-xl">
-                    <span class="font-extrabold text-sky-800 block mb-0.5">Cooling</span>
-                    <div>J: ${w.cooling?.jantan || '-'}</div>
-                    <div>B: ${w.cooling?.betina || '-'}</div>
-                  </div>
-                  <div class="bg-amber-50/70 p-2 rounded-xl">
-                    <span class="font-extrabold text-amber-800 block mb-0.5">Center</span>
-                    <div>M: ${w.center?.mix || '-'}</div>
-                    <div>J: ${w.center?.jantan || '-'}</div>
-                    <div>B: ${w.center?.betina || '-'}</div>
-                  </div>
-                  <div class="bg-emerald-50/70 p-2 rounded-xl">
-                    <span class="font-extrabold text-emerald-800 block mb-0.5">Fan</span>
-                    <div>J: ${w.fan?.jantan || '-'}</div>
-                    <div>B: ${w.fan?.betina || '-'}</div>
-                  </div>
+                  <div class="bg-sky-50 p-2 rounded-xl"><strong class="text-sky-800 block">Cooling</strong>J: ${w.cooling?.jantan || '-'}<br>B: ${w.cooling?.betina || '-'}</div>
+                  <div class="bg-amber-50 p-2 rounded-xl"><strong class="text-amber-800 block">Center</strong>M: ${w.center?.mix || '-'}<br>J: ${w.center?.jantan || '-'}<br>B: ${w.center?.betina || '-'}</div>
+                  <div class="bg-emerald-50 p-2 rounded-xl"><strong class="text-emerald-800 block">Fan</strong>J: ${w.fan?.jantan || '-'}<br>B: ${w.fan?.betina || '-'}</div>
                 </div>
-
                 <div class="flex items-center justify-end gap-2 pt-1">
-                  <button type="button" onclick="openAmendWeightModal('${w.id}')" class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-[#9f1239] font-bold text-xs flex items-center gap-1 transition">
+                  <button type="button" onclick="openAmendWeightModal('${w.id}')" class="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center gap-1">
                     <i data-lucide="pencil" class="w-3 h-3"></i> Amend
                   </button>
-                  <button type="button" onclick="promptDeleteWeight('${w.id}')" class="px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 font-bold text-xs flex items-center gap-1 transition">
+                  <button type="button" onclick="promptDeleteWeight('${w.id}')" class="px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 font-bold text-xs flex items-center gap-1">
                     <i data-lucide="trash-2" class="w-3 h-3"></i> Delete
                   </button>
                 </div>
@@ -1503,16 +1461,17 @@
           }).join('')}
         </div>
 
-        <!-- Mortality Activity Logs Section -->
+        <!-- Mortality Activity Logs -->
         <div class="space-y-2.5 pt-2">
           <div class="flex items-center justify-between px-1">
-            <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-700">Mortality Activity Logs (${filteredLogs.length})</h3>
+            <h3 class="font-extrabold text-sm text-slate-900">Mortality Activity Logs (${filteredLogs.length})</h3>
             <span class="text-[10.5px] font-bold text-[#9f1239] bg-rose-50 px-2 py-0.5 rounded-full">PIN Required</span>
           </div>
+
           ${filteredLogs.length === 0 ? `
-            <div class="bg-white rounded-2xl p-5 text-center border border-rose-100">
-              <p class="text-xs font-bold text-slate-600">No mortality records found</p>
-              <p class="text-[11px] text-slate-400 mt-1">Switch to Daily Input to submit a record.</p>
+            <div class="bg-white rounded-3xl p-8 text-center border border-rose-100">
+              <p class="text-sm font-bold text-slate-600">No mortality records found</p>
+              <p class="text-xs text-slate-400 mt-1">Switch to Daily Input to submit a record.</p>
             </div>
           ` : filteredLogs.map(log => {
             const grp = getGroupById(log.groupId);
@@ -1535,7 +1494,6 @@
                       ${log.dateTime.replace('T', ' ')}
                     </p>
                   </div>
-
                   <div class="text-right">
                     <span class="text-lg font-black text-[#881337]">${total}</span>
                     <span class="block text-[10px] font-bold uppercase text-slate-400">Total Birds</span>
@@ -1554,10 +1512,10 @@
                 </div>
 
                 <div class="flex items-center justify-end gap-2 pt-1">
-                  <button type="button" onclick="promptAmendLog('${log.id}')" class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-[#9f1239] font-bold text-xs flex items-center gap-1 transition">
+                  <button type="button" onclick="promptAmendLog('${log.id}')" class="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-[#9f1239] font-bold text-xs flex items-center gap-1">
                     <i data-lucide="lock" class="w-3 h-3"></i> Amend
                   </button>
-                  <button type="button" onclick="promptDeleteLog('${log.id}')" class="px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 font-bold text-xs flex items-center gap-1 transition">
+                  <button type="button" onclick="promptDeleteLog('${log.id}')" class="px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 font-bold text-xs flex items-center gap-1">
                     <i data-lucide="trash-2" class="w-3 h-3"></i> Delete
                   </button>
                 </div>
@@ -1571,6 +1529,59 @@
     function setLogFilter(groupId) {
       logFilterGroupId = groupId;
       renderApp();
+    }
+
+    function openAmendWeightModal(weightId) {
+      const w = (appState.weights || []).find(item => item.id === weightId);
+      if (!w) return;
+      amendingWeightId = weightId;
+      const grp = getGroupById(w.groupId);
+      const hse = getHouseById(w.houseId);
+      document.getElementById('amend-weight-meta').textContent = `${grp ? grp.name : ''} • ${hse ? hse.number : ''} (Day ${w.dayAge})`;
+      document.getElementById('amend-weight-date').value = w.date || getTodayDateStr();
+      document.getElementById('amend-weight-day').value = w.dayAge || 7;
+      document.getElementById('amend-w-cooling-jantan').value = w.cooling?.jantan || '';
+      document.getElementById('amend-w-cooling-betina').value = w.cooling?.betina || '';
+      document.getElementById('amend-w-center-mix').value = w.center?.mix || '';
+      document.getElementById('amend-w-center-jantan').value = w.center?.jantan || '';
+      document.getElementById('amend-w-center-betina').value = w.center?.betina || '';
+      document.getElementById('amend-w-fan-jantan').value = w.fan?.jantan || '';
+      document.getElementById('amend-w-fan-betina').value = w.fan?.betina || '';
+      document.getElementById('amend-weight-modal').classList.remove('hidden');
+    }
+
+    function closeAmendWeightModal() {
+      amendingWeightId = null;
+      document.getElementById('amend-weight-modal').classList.add('hidden');
+    }
+
+    async function saveAmendedWeight() {
+      const w = (appState.weights || []).find(item => item.id === amendingWeightId);
+      if (!w) return;
+      const nowTs = nextTimestamp();
+      w.date = document.getElementById('amend-weight-date').value || w.date;
+      w.dayAge = Math.max(1, parseInt(document.getElementById('amend-weight-day').value || w.dayAge || '7', 10));
+      w.cooling = { mix: '', jantan: formatWeight3(document.getElementById('amend-w-cooling-jantan').value), betina: formatWeight3(document.getElementById('amend-w-cooling-betina').value) };
+      w.center = { mix: formatWeight3(document.getElementById('amend-w-center-mix').value), jantan: formatWeight3(document.getElementById('amend-w-center-jantan').value), betina: formatWeight3(document.getElementById('amend-w-center-betina').value) };
+      w.fan = { mix: '', jantan: formatWeight3(document.getElementById('amend-w-fan-jantan').value), betina: formatWeight3(document.getElementById('amend-w-fan-betina').value) };
+      w.updatedAt = nowTs;
+      closeAmendWeightModal();
+      renderApp();
+      await saveAndSync(true, 'Weight record amended & synced to Dropbox');
+    }
+
+    function promptDeleteWeight(weightId) {
+      requestPinVerification(
+        'PIN Required to Delete',
+        'Enter Admin PIN to delete this weight sampling record',
+        async () => {
+          appState.weights = (appState.weights || []).filter(w => w.id !== weightId);
+          if (!Array.isArray(appState.deletedWeightIds)) appState.deletedWeightIds = [];
+          appState.deletedWeightIds.push(weightId);
+          renderApp();
+          await saveAndSync(true, 'Weight record deleted & synced to Dropbox');
+        }
+      );
     }
 
     function promptAmendLog(logId) {
@@ -1600,12 +1611,10 @@
     async function saveAmendedLog() {
       const log = appState.logs.find(l => l.id === amendingLogId);
       if (!log) return;
-      const nowTs = nextTimestamp();
       log.dateTime = document.getElementById('amend-datetime').value || log.dateTime;
       log.dead = Math.max(0, parseInt(document.getElementById('amend-dead').value || '0', 10));
       log.cull = Math.max(0, parseInt(document.getElementById('amend-cull').value || '0', 10));
-      log.updatedAt = nowTs;
-      appState.updatedAt = nowTs;
+      log.updatedAt = nextTimestamp();
       closeAmendModal();
       renderApp();
       await saveAndSync(true, 'Record amended & synced to Dropbox');
@@ -1616,87 +1625,17 @@
         'PIN Required to Delete',
         'Enter security PIN to permanently remove this record',
         async () => {
-          const nowTs = nextTimestamp();
-          if (!Array.isArray(appState.deletedLogIds)) appState.deletedLogIds = [];
-          if (!appState.deletedLogIds.includes(logId)) appState.deletedLogIds.push(logId);
-          if (appState.deletedLogIds.length > 1000) appState.deletedLogIds = appState.deletedLogIds.slice(-1000);
           appState.logs = appState.logs.filter(l => l.id !== logId);
-          appState.updatedAt = nowTs;
+          if (!Array.isArray(appState.deletedLogIds)) appState.deletedLogIds = [];
+          appState.deletedLogIds.push(logId);
           renderApp();
           await saveAndSync(true, 'Record deleted & synced to Dropbox');
         }
       );
     }
 
-    function openAmendWeightModal(weightId) {
-      const w = (appState.weights || []).find(item => item.id === weightId);
-      if (!w) return;
-      amendingWeightId = weightId;
-      const grp = getGroupById(w.groupId);
-      const hse = getHouseById(w.houseId);
-      document.getElementById('amend-weight-meta').textContent = `${grp ? grp.name : ''} • ${hse ? hse.number : ''}`;
-      document.getElementById('amend-weight-date').value = w.date || getTodayDateStr();
-      document.getElementById('amend-weight-day').value = w.dayAge || 7;
-      document.getElementById('amend-w-cooling-jantan').value = w.cooling?.jantan || '';
-      document.getElementById('amend-w-cooling-betina').value = w.cooling?.betina || '';
-      document.getElementById('amend-w-center-mix').value = w.center?.mix || '';
-      document.getElementById('amend-w-center-jantan').value = w.center?.jantan || '';
-      document.getElementById('amend-w-center-betina').value = w.center?.betina || '';
-      document.getElementById('amend-w-fan-jantan').value = w.fan?.jantan || '';
-      document.getElementById('amend-w-fan-betina').value = w.fan?.betina || '';
-      document.getElementById('amend-weight-modal').classList.remove('hidden');
-    }
-
-    function closeAmendWeightModal() {
-      amendingWeightId = null;
-      document.getElementById('amend-weight-modal').classList.add('hidden');
-    }
-
-    async function saveAmendedWeight() {
-      const w = (appState.weights || []).find(item => item.id === amendingWeightId);
-      if (!w) return;
-      const nowTs = nextTimestamp();
-      w.date = document.getElementById('amend-weight-date').value || w.date;
-      w.dayAge = Math.max(1, parseInt(document.getElementById('amend-weight-day').value || w.dayAge || '7', 10));
-      w.updatedAt = nowTs;
-      w.cooling = {
-        jantan: formatWeight3(document.getElementById('amend-w-cooling-jantan').value),
-        betina: formatWeight3(document.getElementById('amend-w-cooling-betina').value)
-      };
-      w.center = {
-        mix: formatWeight3(document.getElementById('amend-w-center-mix').value),
-        jantan: formatWeight3(document.getElementById('amend-w-center-jantan').value),
-        betina: formatWeight3(document.getElementById('amend-w-center-betina').value)
-      };
-      w.fan = {
-        jantan: formatWeight3(document.getElementById('amend-w-fan-jantan').value),
-        betina: formatWeight3(document.getElementById('amend-w-fan-betina').value)
-      };
-      appState.updatedAt = nowTs;
-      closeAmendWeightModal();
-      renderApp();
-      await saveAndSync(true, 'Weight record amended & synced to Dropbox');
-    }
-
-    function promptDeleteWeight(weightId) {
-      requestPinVerification(
-        'PIN Required to Delete',
-        'Enter Admin PIN to permanently remove this weight record',
-        async () => {
-          const nowTs = nextTimestamp();
-          if (!Array.isArray(appState.deletedWeightIds)) appState.deletedWeightIds = [];
-          if (!appState.deletedWeightIds.includes(weightId)) appState.deletedWeightIds.push(weightId);
-          if (appState.deletedWeightIds.length > 1000) appState.deletedWeightIds = appState.deletedWeightIds.slice(-1000);
-          appState.weights = (appState.weights || []).filter(w => w.id !== weightId);
-          appState.updatedAt = nowTs;
-          renderApp();
-          await saveAndSync(true, 'Weight record deleted & synced to Dropbox');
-        }
-      );
-    }
-
     // =========================================================================
-    // VIEW 3: CYCLE SUMMARY (USER)
+    // VIEW 4: EXECUTIVE CYCLE SUMMARY (DISPLAY BY GROUP)
     // =========================================================================
     function setSummaryGroupFilter(groupId) {
       summaryFilterGroupId = groupId;
@@ -1737,7 +1676,7 @@
           <div class="mt-2 flex items-end justify-between">
             <div>
               <div class="text-3xl font-black">${totalMortAll.toLocaleString()}</div>
-              <div class="text-xs text-rose-100 mt-0.5">Total Cumulative Mortality (Dead: ${totalDeadAll.toLocaleString()} • Cull: ${totalCullAll.toLocaleString()})</div>
+              <div class="text-xs text-rose-100 mt-0.5">Total Mortality (Dead: ${totalDeadAll.toLocaleString()} • Cull: ${totalCullAll.toLocaleString()})</div>
             </div>
             <div class="text-right">
               <div class="text-2xl font-black text-amber-300">${overallPct}%</div>
@@ -1746,7 +1685,6 @@
           </div>
         </div>
 
-        <!-- Summary by Group -->
         <div class="space-y-2.5">
           <div class="flex items-center justify-between px-1">
             <div>
@@ -1755,46 +1693,29 @@
             </div>
             <span class="px-2.5 py-0.5 rounded-full bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">${appState.groups.length} Groups</span>
           </div>
+
           <div class="space-y-2.5">
             ${groupSummaries.map(({ group, houses, gIntake, gDead, gCull, gMort, gPct, gAge, gProgress }) => {
               const isSelected = summaryFilterGroupId === group.id;
               return `
                 <div onclick="setSummaryGroupFilter('${isSelected ? 'all' : group.id}')"
-                  class="bg-white rounded-2xl p-4 border-2 transition cursor-pointer shadow-2xs space-y-3 ${
-                    isSelected ? 'border-[#9f1239] ring-2 ring-rose-200/70' : 'border-rose-100 hover:border-rose-300'
-                  }">
-                  <div class="flex items-start justify-between gap-2">
+                  class="bg-white rounded-2xl p-4 border-2 transition cursor-pointer shadow-2xs space-y-2.5 ${isSelected ? 'border-[#9f1239] ring-2 ring-rose-200/70' : 'border-rose-100 hover:border-rose-300'}">
+                  <div class="flex items-start justify-between">
                     <div>
                       <div class="flex items-center gap-2">
                         <span class="font-black text-sm text-slate-900">${group.name}</span>
                         <span class="px-2 py-0.5 rounded-md bg-rose-100 text-[#9f1239] text-[10px] font-extrabold">${group.code}</span>
                         <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-extrabold">Cycle ${group.cycleNumber}</span>
                       </div>
-                      <p class="text-[11px] text-slate-500 font-medium mt-1">
-                        ${houses.length} ${houses.length === 1 ? 'House' : 'Houses'} • Day ${gAge}/${group.batchDays} • Intake: <strong class="text-slate-700">${gIntake.toLocaleString()}</strong>
-                      </p>
+                      <p class="text-[11px] text-slate-500 mt-1">${houses.length} Houses • Day ${gAge}/${group.batchDays} • Intake: ${gIntake.toLocaleString()}</p>
                     </div>
                     <div class="text-right">
-                      <div class="text-lg font-black text-[#881337] leading-none">${gMort.toLocaleString()}</div>
-                      <span class="inline-block mt-1 px-2 py-0.5 rounded-full bg-rose-50 text-[#9f1239] text-[11px] font-extrabold">${gPct}%</span>
-                    </div>
-                  </div>
-                  <div class="grid grid-cols-3 gap-2 text-[11px]">
-                    <div class="bg-rose-50/70 px-2.5 py-1.5 rounded-xl flex items-center justify-between">
-                      <span class="text-slate-500 font-medium">Dead:</span>
-                      <span class="font-extrabold text-[#9f1239]">${gDead.toLocaleString()}</span>
-                    </div>
-                    <div class="bg-amber-50/80 px-2.5 py-1.5 rounded-xl flex items-center justify-between">
-                      <span class="text-slate-500 font-medium">Cull:</span>
-                      <span class="font-extrabold text-amber-800">${gCull.toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-50 px-2.5 py-1.5 rounded-xl flex items-center justify-between">
-                      <span class="text-slate-500 font-medium">Batch:</span>
-                      <span class="font-extrabold text-slate-800">${gProgress}%</span>
+                      <div class="text-lg font-black text-[#881337]">${gMort.toLocaleString()}</div>
+                      <span class="text-[11px] font-extrabold text-[#9f1239]">${gPct}%</span>
                     </div>
                   </div>
                   <div class="w-full h-2 bg-rose-100 rounded-full overflow-hidden">
-                    <div class="h-full bg-gradient-to-r from-[#9f1239] to-[#e11d48] rounded-full transition-all" style="width: ${gProgress}%"></div>
+                    <div class="h-full bg-[#9f1239] rounded-full" style="width: ${gProgress}%"></div>
                   </div>
                 </div>
               `;
@@ -1802,27 +1723,10 @@
           </div>
         </div>
 
-        <div class="flex gap-2 overflow-x-auto no-scrollbar pb-1">
-          <button type="button" onclick="setSummaryGroupFilter('all')" class="px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 transition ${
-            summaryFilterGroupId === 'all' ? 'bg-[#9f1239] text-white' : 'bg-white text-slate-600 border border-rose-100'
-          }">All Groups (${appState.groups.length})</button>
-          ${appState.groups.map(g => `
-            <button type="button" onclick="setSummaryGroupFilter('${g.id}')" class="px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 transition ${
-              summaryFilterGroupId === g.id ? 'bg-[#9f1239] text-white' : 'bg-white text-slate-600 border border-rose-100'
-            }">${g.name} • C${g.cycleNumber}</button>
-          `).join('')}
-        </div>
-
         <div class="space-y-4">
           ${visibleGroupSummaries.map(({ group, houses }) => `
-            <div class="space-y-2.5">
-              <div class="flex items-center justify-between px-1">
-                <div class="flex items-center gap-2">
-                  <h4 class="font-extrabold text-xs uppercase tracking-wider text-slate-700">${group.name}</h4>
-                  <span class="px-2 py-0.5 rounded-md bg-rose-100 text-[#9f1239] text-[10px] font-extrabold">${group.code}</span>
-                </div>
-                <span class="text-xs font-bold text-[#9f1239]">Cycle ${group.cycleNumber} • ${group.batchDays}d</span>
-              </div>
+            <div class="space-y-2">
+              <h4 class="font-extrabold text-xs uppercase tracking-wider text-slate-700 px-1">${group.name} (${group.code}) • Cycle ${group.cycleNumber}</h4>
               <div class="grid grid-cols-2 gap-2.5">
                 ${houses.map(h => {
                   const hLogs = appState.logs.filter(l => l.houseId === h.id);
@@ -1857,11 +1761,18 @@
     }
 
     // =========================================================================
-    // VIEW 4: FARM MANAGER (ADMIN)
+    // VIEW 5: REPORTS (MORTALITY + MOBILE-RESPONSIVE WEIGHT RECORDS)
+    // =========================================================================
+    function renderReportsView() {
+      return renderAdminReportsTab();
+    }
+
+    // =========================================================================
+    // ADMIN VIEW & SUB-TABS
     // =========================================================================
     function renderAdminView() {
       return `
-        <div class="bg-rose-950 text-white px-4 py-2.5 rounded-2xl flex items-center justify-between text-xs shadow-sm no-print">
+        <div class="bg-rose-950 text-white px-4 py-2.5 rounded-2xl flex items-center justify-between text-xs shadow-sm">
           <div class="flex items-center gap-2">
             <i data-lucide="shield-alert" class="w-4 h-4 text-amber-400"></i>
             <span class="font-bold">Admin Unlocked (Auto-locks on close)</span>
@@ -1871,7 +1782,7 @@
           </button>
         </div>
 
-        <div class="bg-white p-1.5 rounded-full border border-rose-100 shadow-2xs grid grid-cols-4 gap-1 no-print">
+        <div class="bg-white p-1.5 rounded-full border border-rose-100 shadow-2xs grid grid-cols-4 gap-1">
           ${[
             { id: 'reports', label: 'Reports' },
             { id: 'houses', label: 'Houses' },
@@ -1884,16 +1795,13 @@
           `).join('')}
         </div>
 
-        ${activeAdminTab === 'reports' ? renderAdminReportsTab(true) : ''}
+        ${activeAdminTab === 'reports' ? renderAdminReportsTab() : ''}
         ${activeAdminTab === 'houses' ? renderAdminHousesTab() : ''}
         ${activeAdminTab === 'groups' ? renderAdminGroupsTab() : ''}
         ${activeAdminTab === 'cycle' ? renderAdminCycleAndPinTab() : ''}
       `;
     }
 
-    // -------------------------------------------------------------------------
-    // AUTOMATED FARM REPORT (USER & ADMIN) WITH PRINT/PDF + MOBILE WEIGHT CARDS
-    // -------------------------------------------------------------------------
     function renderAdminReportsTab() {
       const grp = getGroupById(reportGroupId) || appState.groups[0];
       const houses = getHousesByGroup(grp?.id);
@@ -1913,57 +1821,36 @@
       const rows = sortedDays.map(d => {
         const total = d.dead + d.cull;
         runningTotal += total;
-        const age = hse ? calculateBirdAge(hse.intakeDate, d.date) : 0;
-        return { ...d, age, total, runningTotal };
+        return { ...d, age: hse ? calculateBirdAge(hse.intakeDate, d.date) : 0, total, runningTotal };
       });
-
-      const houseWeights = hse
-        ? (appState.weights || [])
-            .filter(w => w.houseId === hse.id)
-            .sort((a, b) => (a.dayAge || 0) - (b.dayAge || 0))
-        : [];
 
       const intake = hse ? Number(hse.birdsIntake || 0) : 0;
       const finalPct = intake > 0 ? ((runningTotal / intake) * 100).toFixed(2) : '0.00';
+      const houseWeights = hse
+        ? (appState.weights || []).filter(w => w.houseId === hse.id).sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+        : [];
 
       return `
         <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-4 print-area">
           <div class="flex items-center justify-between">
             <h3 class="font-extrabold text-base text-slate-900">Automated Farm Report</h3>
-            <span class="px-2.5 py-0.5 rounded-full bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">
-              Cycle ${grp ? grp.cycleNumber : '-'}
-            </span>
+            <span class="px-2.5 py-0.5 rounded-full bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">Cycle ${grp ? grp.cycleNumber : '-'}</span>
           </div>
 
           <div class="grid grid-cols-2 gap-2.5 no-print">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-500 mb-1">Select Group</label>
-              <select onchange="handleReportGroupChange(this.value)" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold text-slate-800 bg-rose-50/30">
-                ${appState.groups.map(g => `<option value="${g.id}" ${g.id === grp?.id ? 'selected' : ''}>${g.name} (${g.code})</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-500 mb-1">Select House No</label>
-              <select onchange="handleReportHouseChange(this.value)" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold text-slate-800 bg-rose-50/30">
-                ${houses.map(h => `<option value="${h.id}" ${h.id === hse?.id ? 'selected' : ''}>${h.number} (${h.supplier})</option>`).join('')}
-              </select>
-            </div>
+            <select onchange="handleReportGroupChange(this.value)" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
+              ${appState.groups.map(g => `<option value="${g.id}" ${g.id === grp?.id ? 'selected' : ''}>${g.name} (${g.code})</option>`).join('')}
+            </select>
+            <select onchange="handleReportHouseChange(this.value)" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
+              ${houses.map(h => `<option value="${h.id}" ${h.id === hse?.id ? 'selected' : ''}>${h.number} (${h.supplier})</option>`).join('')}
+            </select>
           </div>
 
           ${hse ? `
             <div class="p-3 rounded-2xl bg-rose-50/80 border border-rose-100 grid grid-cols-3 gap-2 text-center">
-              <div>
-                <span class="block text-[10px] font-bold text-slate-500">Intake Date</span>
-                <span class="text-xs font-extrabold text-slate-800">${hse.intakeDate}</span>
-              </div>
-              <div>
-                <span class="block text-[10px] font-bold text-slate-500">Birds Intake</span>
-                <span class="text-xs font-extrabold text-slate-800">${intake.toLocaleString()}</span>
-              </div>
-              <div>
-                <span class="block text-[10px] font-bold text-slate-500">Supplier</span>
-                <span class="text-xs font-extrabold text-[#9f1239] truncate block">${hse.supplier}</span>
-              </div>
+              <div><span class="block text-[10px] font-bold text-slate-500">Intake Date</span><span class="text-xs font-extrabold">${hse.intakeDate}</span></div>
+              <div><span class="block text-[10px] font-bold text-slate-500">Birds Intake</span><span class="text-xs font-extrabold">${intake.toLocaleString()}</span></div>
+              <div><span class="block text-[10px] font-bold text-slate-500">Supplier</span><span class="text-xs font-extrabold text-[#9f1239] truncate block">${hse.supplier}</span></div>
             </div>
 
             <div class="overflow-x-auto rounded-2xl border border-rose-100">
@@ -1980,16 +1867,14 @@
                 </thead>
                 <tbody class="divide-y divide-rose-100">
                   ${rows.length === 0 ? `
-                    <tr>
-                      <td colspan="6" class="py-5 text-center text-slate-400 font-medium">No mortality entries logged for ${hse.number} yet.</td>
-                    </tr>
+                    <tr><td colspan="6" class="py-6 text-center text-slate-400">No mortality entries logged for ${hse.number} yet.</td></tr>
                   ` : rows.map(r => `
-                    <tr class="hover:bg-rose-50/50">
-                      <td class="py-2 px-2.5 font-bold text-slate-700 whitespace-nowrap">${r.date}</td>
+                    <tr>
+                      <td class="py-2 px-2.5 font-bold text-slate-700">${r.date}</td>
                       <td class="py-2 px-2 text-center font-extrabold text-[#9f1239]">D${r.age}</td>
-                      <td class="py-2 px-2 text-right font-semibold text-slate-700">${r.dead}</td>
-                      <td class="py-2 px-2 text-right font-semibold text-slate-700">${r.cull}</td>
-                      <td class="py-2 px-2 text-right font-extrabold text-slate-900">${r.total}</td>
+                      <td class="py-2 px-2 text-right">${r.dead}</td>
+                      <td class="py-2 px-2 text-right">${r.cull}</td>
+                      <td class="py-2 px-2 text-right font-extrabold">${r.total}</td>
                       <td class="py-2 px-2.5 text-right font-black text-[#881337]">${r.runningTotal}</td>
                     </tr>
                   `).join('')}
@@ -1997,102 +1882,51 @@
               </table>
             </div>
 
+            <!-- Weight Sampling Records (Mobile Cards) -->
+            <div class="space-y-2 pt-1">
+              <h4 class="text-xs font-extrabold text-slate-800">Weight Sampling Records (kg)</h4>
+              ${houseWeights.length === 0 ? `
+                <p class="text-xs text-slate-400 bg-rose-50/40 p-3 rounded-xl text-center">No weight sampling records for ${hse.number} yet.</p>
+              ` : houseWeights.map(w => `
+                <div class="p-3 rounded-2xl border border-rose-100 bg-rose-50/30 space-y-1.5 text-[11px]">
+                  <div class="flex justify-between font-extrabold text-slate-800">
+                    <span>${w.date}</span>
+                    <span class="text-[#9f1239]">Day ${w.dayAge}</span>
+                  </div>
+                  <div class="grid grid-cols-3 gap-1.5">
+                    <div class="bg-sky-50 p-2 rounded-lg"><strong class="text-sky-800 block">Cooling</strong>J: ${w.cooling?.jantan || '-'}<br>B: ${w.cooling?.betina || '-'}</div>
+                    <div class="bg-amber-50 p-2 rounded-lg"><strong class="text-amber-800 block">Center</strong>M: ${w.center?.mix || '-'}<br>J: ${w.center?.jantan || '-'}<br>B: ${w.center?.betina || '-'}</div>
+                    <div class="bg-emerald-50 p-2 rounded-lg"><strong class="text-emerald-800 block">Fan</strong>J: ${w.fan?.jantan || '-'}<br>B: ${w.fan?.betina || '-'}</div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+
             <div class="bg-gradient-to-r from-[#881337] to-[#be123c] rounded-2xl p-4 text-white flex items-center justify-between">
               <div>
-                <span class="text-[10.5px] font-bold uppercase tracking-wider text-rose-200">Running Total vs Intake</span>
+                <span class="text-[10.5px] font-bold uppercase text-rose-200">Running Total vs Intake</span>
                 <div class="text-sm font-extrabold mt-0.5">${runningTotal.toLocaleString()} / ${intake.toLocaleString()} Birds</div>
               </div>
               <div class="text-right">
-                <span class="text-[10.5px] font-bold uppercase tracking-wider text-rose-200">Mortality %</span>
+                <span class="text-[10.5px] font-bold uppercase text-rose-200">Mortality %</span>
                 <div class="text-2xl font-black text-amber-300">${finalPct}%</div>
               </div>
             </div>
 
-            <!-- Weight Sampling Records (Mobile Cards + Print Table) -->
-            <div class="space-y-2 pt-2">
-              <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-700">Weight Sampling Records (kg)</h4>
-              ${houseWeights.length === 0 ? `
-                <div class="rounded-2xl border border-rose-100 bg-rose-50/40 p-4 text-center text-xs text-slate-400 font-medium">
-                  No weight sampling records logged for ${hse.number} yet.
-                </div>
-              ` : `
-                <!-- Mobile Card Layout -->
-                <div class="space-y-2 sm:hidden">
-                  ${houseWeights.map(w => `
-                    <div class="rounded-2xl border border-rose-100 bg-rose-50/40 p-3 space-y-2 text-[11px]">
-                      <div class="flex items-center justify-between">
-                        <span class="font-extrabold text-[#9f1239]">Day ${w.dayAge}</span>
-                        <span class="font-semibold text-slate-500">${w.date}</span>
-                      </div>
-                      <div class="grid grid-cols-3 gap-1.5">
-                        <div class="bg-white rounded-xl p-2 border border-sky-100">
-                          <span class="font-extrabold text-sky-800 block">Cooling</span>
-                          <div>J: ${w.cooling?.jantan || '-'}</div>
-                          <div>B: ${w.cooling?.betina || '-'}</div>
-                        </div>
-                        <div class="bg-white rounded-xl p-2 border border-amber-100">
-                          <span class="font-extrabold text-amber-800 block">Center</span>
-                          <div>M: ${w.center?.mix || '-'}</div>
-                          <div>J: ${w.center?.jantan || '-'}</div>
-                          <div>B: ${w.center?.betina || '-'}</div>
-                        </div>
-                        <div class="bg-white rounded-xl p-2 border border-emerald-100">
-                          <span class="font-extrabold text-emerald-800 block">Fan</span>
-                          <div>J: ${w.fan?.jantan || '-'}</div>
-                          <div>B: ${w.fan?.betina || '-'}</div>
-                        </div>
-                      </div>
-                    </div>
-                  `).join('')}
-                </div>
-
-                <!-- Table Layout for Larger Screens & Print -->
-                <div class="hidden sm:block overflow-x-auto rounded-2xl border border-rose-100">
-                  <table class="w-full text-left border-collapse text-[10.5px]">
-                    <thead>
-                      <tr class="bg-rose-100 text-[#9f1239] font-extrabold">
-                        <th class="py-2 px-2">Date</th>
-                        <th class="py-2 px-1.5 text-center">Day</th>
-                        <th class="py-2 px-1.5">Cooling (J/B)</th>
-                        <th class="py-2 px-1.5">Center (M/J/B)</th>
-                        <th class="py-2 px-1.5">Fan (J/B)</th>
-                      </tr>
-                    </thead>
-                    <tbody class="divide-y divide-rose-100">
-                      ${houseWeights.map(w => `
-                        <tr>
-                          <td class="py-2 px-2 font-semibold whitespace-nowrap">${w.date}</td>
-                          <td class="py-2 px-1.5 text-center font-extrabold text-[#9f1239]">D${w.dayAge}</td>
-                          <td class="py-2 px-1.5">${w.cooling?.jantan || '-'}/${w.cooling?.betina || '-'}</td>
-                          <td class="py-2 px-1.5">${w.center?.mix || '-'}/${w.center?.jantan || '-'}/${w.center?.betina || '-'}</td>
-                          <td class="py-2 px-1.5">${w.fan?.jantan || '-'}/${w.fan?.betina || '-'}</td>
-                        </tr>
-                      `).join('')}
-                    </tbody>
-                  </table>
-                </div>
-              `}
-            </div>
-
-            <!-- Export & Print / PDF Actions -->
             <div class="grid grid-cols-3 gap-2 no-print">
-              <button type="button" onclick="exportReportCSV()" class="py-2.5 px-2 rounded-xl border border-rose-200 text-[#9f1239] font-extrabold text-[11px] hover:bg-rose-50 flex items-center justify-center gap-1">
+              <button type="button" onclick="exportReportCSV()" class="py-2.5 px-2 rounded-xl border border-rose-200 text-[#9f1239] font-extrabold text-[11px] flex items-center justify-center gap-1">
                 <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i> CSV
               </button>
-              <button type="button" onclick="copyWhatsAppReport()" class="py-2.5 px-2 rounded-xl border border-rose-200 text-[#9f1239] font-extrabold text-[11px] hover:bg-rose-50 flex items-center justify-center gap-1">
+              <button type="button" onclick="copyWhatsAppReport()" class="py-2.5 px-2 rounded-xl bg-[#9f1239] text-white font-extrabold text-[11px] flex items-center justify-center gap-1">
                 <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copy
               </button>
-              <button type="button" onclick="printReport()" class="py-2.5 px-2 rounded-xl bg-[#9f1239] text-white font-extrabold text-[11px] shadow-sm flex items-center justify-center gap-1">
-                <i data-lucide="printer" class="w-3.5 h-3.5"></i> Print / PDF
+              <button type="button" onclick="window.print()" class="py-2.5 px-2 rounded-xl bg-slate-900 text-white font-extrabold text-[11px] flex items-center justify-center gap-1">
+                <i data-lucide="printer" class="w-3.5 h-3.5"></i> PDF
               </button>
             </div>
           ` : ''}
         </div>
       `;
-    }
-
-    function printReport() {
-      window.print();
     }
 
     function handleReportGroupChange(gid) {
@@ -2110,7 +1944,6 @@
       const grp = getGroupById(reportGroupId);
       const hse = getHouseById(reportHouseId);
       if (!grp || !hse) return;
-
       const houseLogs = appState.logs.filter(l => l.houseId === hse.id);
       const dailyMap = {};
       houseLogs.forEach(l => {
@@ -2119,16 +1952,14 @@
         dailyMap[d].dead += Number(l.dead || 0);
         dailyMap[d].cull += Number(l.cull || 0);
       });
-
       const sorted = Object.values(dailyMap).sort((a, b) => a.date.localeCompare(b.date));
       let run = 0;
       const lines = [
-        `MIV MORTALITY & WEIGHT REPORT - ${grp.name} (${grp.code}) - HOUSE ${hse.number} - CYCLE ${grp.cycleNumber}`,
+        `MIV MORTALITY REPORT - ${grp.name} (${grp.code}) - HOUSE ${hse.number} - CYCLE ${grp.cycleNumber}`,
         `Supplier,${hse.supplier},Intake Date,${hse.intakeDate},Birds Intake,${hse.birdsIntake}`,
         '',
         'Date,Age (Day),Dead,Cull,Daily Total,Running Total,Mortality % vs Intake'
       ];
-
       sorted.forEach(r => {
         const tot = r.dead + r.cull;
         run += tot;
@@ -2136,20 +1967,11 @@
         const pct = hse.birdsIntake > 0 ? ((run / hse.birdsIntake) * 100).toFixed(2) : '0.00';
         lines.push(`${r.date},${age},${r.dead},${r.cull},${tot},${run},${pct}%`);
       });
-
-      const houseWeights = (appState.weights || []).filter(w => w.houseId === hse.id);
-      if (houseWeights.length > 0) {
-        lines.push('', 'WEIGHT SAMPLING (KG)', 'Date,Day,Cooling Jantan,Cooling Betina,Center Mix,Center Jantan,Center Betina,Fan Jantan,Fan Betina');
-        houseWeights.forEach(w => {
-          lines.push(`${w.date},${w.dayAge},${w.cooling?.jantan || ''},${w.cooling?.betina || ''},${w.center?.mix || ''},${w.center?.jantan || ''},${w.center?.betina || ''},${w.fan?.jantan || ''},${w.fan?.betina || ''}`);
-        });
-      }
-
       const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `MIV_Report_${grp.name.replace(/\s+/g, '_')}_${hse.number}_Cyc${grp.cycleNumber}.csv`;
+      a.download = `MIV_Mortality_${grp.name.replace(/\s+/g, '_')}_${hse.number}_Cyc${grp.cycleNumber}.csv`;
       a.click();
       URL.revokeObjectURL(url);
       showToast('CSV Farm Report downloaded');
@@ -2159,97 +1981,46 @@
       const grp = getGroupById(reportGroupId);
       const hse = getHouseById(reportHouseId);
       if (!grp || !hse) return;
-
       const houseLogs = appState.logs.filter(l => l.houseId === hse.id);
       const dead = houseLogs.reduce((s, l) => s + Number(l.dead || 0), 0);
       const cull = houseLogs.reduce((s, l) => s + Number(l.cull || 0), 0);
       const run = dead + cull;
       const pct = hse.birdsIntake > 0 ? ((run / hse.birdsIntake) * 100).toFixed(2) : '0.00';
       const age = calculateBirdAge(hse.intakeDate, getTodayDateStr());
-
-      const text = `*MIV MORTALITY & WEIGHT REPORT*\nGroup: ${grp.name} (${grp.code}) | Cycle ${grp.cycleNumber}\nHouse: ${hse.number} (Age: Day ${age})\nSupplier: ${hse.supplier}\nIntake Date: ${hse.intakeDate}\nBirds Intake: ${hse.birdsIntake.toLocaleString()}\nTotal Dead: ${dead} | Total Cull: ${cull}\nRunning Total: *${run.toLocaleString()} birds (${pct}%)*`;
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
+      const text = `*MIV MORTALITY REPORT*\nGroup: ${grp.name} (${grp.code}) | Cycle ${grp.cycleNumber}\nHouse: ${hse.number} (Age: Day ${age})\nSupplier: ${hse.supplier}\nIntake Date: ${hse.intakeDate}\nBirds Intake: ${hse.birdsIntake.toLocaleString()}\nTotal Dead: ${dead} | Total Cull: ${cull}\nRunning Total: *${run.toLocaleString()} birds (${pct}%)*`;
+      navigator.clipboard?.writeText(text);
       showToast('Formatted report copied to clipboard');
     }
 
-    // -------------------------------------------------------------------------
-    // ADMIN TAB B: HOUSES
-    // -------------------------------------------------------------------------
     function renderAdminHousesTab() {
       const editH = editingHouseId ? getHouseById(editingHouseId) : null;
       return `
         <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3.5">
           <h3 class="font-extrabold text-base text-slate-900">${editH ? 'Update House Details' : 'Add New House'}</h3>
           <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">Farm Group</label>
-              <select id="house-form-group" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
-                ${appState.groups.map(g => `<option value="${g.id}" ${(editH ? editH.groupId : selectedGroupId) === g.id ? 'selected' : ''}>${g.name}</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">House Number</label>
-              <input id="house-form-number" type="text" placeholder="e.g. H7" value="${editH ? editH.number : ''}"
-                class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-            </div>
+            <select id="house-form-group" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold bg-rose-50/30">
+              ${appState.groups.map(g => `<option value="${g.id}" ${(editH ? editH.groupId : selectedGroupId) === g.id ? 'selected' : ''}>${g.name}</option>`).join('')}
+            </select>
+            <input id="house-form-number" type="text" placeholder="e.g. H7" value="${editH ? editH.number : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
           <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">Birds Intake</label>
-              <input id="house-form-intake" type="number" min="0" placeholder="30000" value="${editH ? editH.birdsIntake : ''}"
-                class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">Supplier</label>
-              <input id="house-form-supplier" type="text" placeholder="e.g. CP Breeder" value="${editH ? editH.supplier : ''}"
-                class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-            </div>
+            <input id="house-form-intake" type="number" min="0" placeholder="30000" value="${editH ? editH.birdsIntake : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+            <input id="house-form-supplier" type="text" placeholder="Supplier" value="${editH ? editH.supplier : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
-          <div>
-            <label class="block text-[11px] font-bold text-slate-600 mb-1">Date Intake (Day 0, Next Day = Day 1)</label>
-            <input id="house-form-date" type="date" value="${editH ? editH.intakeDate : getTodayDateStr()}"
-              class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-          </div>
+          <input id="house-form-date" type="date" value="${editH ? editH.intakeDate : getTodayDateStr()}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           <div class="flex gap-2">
-            ${editH ? `<button type="button" onclick="cancelEditHouse()" class="px-4 py-3 rounded-2xl border border-slate-200 text-xs font-bold text-slate-600">Cancel</button>` : ''}
-            <button type="button" onclick="saveHouseForm()" class="flex-1 py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs shadow-md">
-              ${editH ? 'Update House & Sync Dropbox' : 'Add House & Sync Dropbox'}
-            </button>
+            ${editH ? `<button type="button" onclick="editingHouseId = null; renderApp();" class="px-4 py-3 rounded-2xl border border-slate-200 text-xs font-bold">Cancel</button>` : ''}
+            <button type="button" onclick="saveHouseForm()" class="flex-1 py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs">${editH ? 'Update House' : 'Add House'}</button>
           </div>
         </div>
-        <div class="space-y-2.5">
-          <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-500 px-1">Configured Houses (${appState.houses.length})</h4>
+        <div class="space-y-2">
           ${appState.houses.map(h => {
             const g = getGroupById(h.groupId);
-            const age = calculateBirdAge(h.intakeDate, getTodayDateStr());
-            return `
-              <div class="bg-white rounded-2xl p-3.5 border border-rose-100 flex items-center justify-between gap-2">
-                <div>
-                  <div class="flex items-center gap-2">
-                    <span class="px-2 py-0.5 rounded-md bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">${g ? g.name : '-'} • ${h.number}</span>
-                    <span class="text-[11px] font-bold text-slate-500">Day ${age}</span>
-                  </div>
-                  <p class="text-xs font-bold text-slate-800 mt-1">${Number(h.birdsIntake).toLocaleString()} Birds • ${h.supplier}</p>
-                  <p class="text-[11px] text-slate-400">Intake Date: ${h.intakeDate}</p>
-                </div>
-                <div class="flex items-center gap-1.5">
-                  <button type="button" onclick="startEditHouse('${h.id}')" class="p-2 rounded-xl bg-rose-50 text-[#9f1239] hover:bg-rose-100"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>
-                  <button type="button" onclick="deleteHouse('${h.id}')" class="p-2 rounded-xl bg-red-50 text-red-600 hover:bg-red-100"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
-                </div>
-              </div>
-            `;
+            return `<div class="bg-white rounded-2xl p-3 border border-rose-100 flex items-center justify-between text-xs"><div><strong class="text-[#9f1239]">${g ? g.name : ''} • ${h.number}</strong> (${Number(h.birdsIntake).toLocaleString()} birds)</div><button type="button" onclick="editingHouseId='${h.id}'; renderApp();" class="px-3 py-1 rounded-lg bg-rose-50 text-[#9f1239] font-bold">Edit</button></div>`;
           }).join('')}
         </div>
       `;
     }
-
-    function startEditHouse(hid) { editingHouseId = hid; renderApp(); }
-    function cancelEditHouse() { editingHouseId = null; renderApp(); }
 
     async function saveHouseForm() {
       const groupId = document.getElementById('house-form-group').value;
@@ -2257,8 +2028,7 @@
       const birdsIntake = Math.max(0, parseInt(document.getElementById('house-form-intake').value || '0', 10));
       const supplier = document.getElementById('house-form-supplier').value.trim() || 'Standard Supplier';
       const intakeDate = document.getElementById('house-form-date').value || getTodayDateStr();
-      if (!number) { showToast('Enter a House Number (e.g. H1)', true); return; }
-
+      if (!number) { showToast('Enter a House Number', true); return; }
       if (editingHouseId) {
         const h = getHouseById(editingHouseId);
         if (h) Object.assign(h, { groupId, number, birdsIntake, supplier, intakeDate });
@@ -2266,77 +2036,31 @@
       } else {
         appState.houses.push({ id: 'h-' + Date.now(), groupId, number, birdsIntake, supplier, intakeDate });
       }
-      appState.updatedAt = nextTimestamp();
       renderApp();
       await saveAndSync(true, 'House saved & synced to Dropbox');
     }
 
-    async function deleteHouse(hid) {
-      appState.houses = appState.houses.filter(h => h.id !== hid);
-      appState.updatedAt = nextTimestamp();
-      renderApp();
-      await saveAndSync(true, 'House removed & synced');
-    }
-
-    // -------------------------------------------------------------------------
-    // ADMIN TAB C: GROUPS
-    // -------------------------------------------------------------------------
     function renderAdminGroupsTab() {
       const editG = editingGroupId ? getGroupById(editingGroupId) : null;
       return `
-        <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3.5">
+        <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3">
           <h3 class="font-extrabold text-base text-slate-900">${editG ? 'Update Farm Group' : 'Add Farm Group'}</h3>
           <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">Group Name</label>
-              <input id="group-form-name" type="text" placeholder="e.g. FARM E" value="${editG ? editG.name : ''}"
-                class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold text-slate-600 mb-1">Location / Tag Code</label>
-              <input id="group-form-code" type="text" placeholder="e.g. KP" value="${editG ? editG.code : ''}"
-                class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
-            </div>
+            <input id="group-form-name" type="text" placeholder="FARM E" value="${editG ? editG.name : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+            <input id="group-form-code" type="text" placeholder="KP" value="${editG ? editG.code : ''}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
-          <div class="flex gap-2">
-            ${editG ? `<button type="button" onclick="cancelEditGroup()" class="px-4 py-3 rounded-2xl border border-slate-200 text-xs font-bold text-slate-600">Cancel</button>` : ''}
-            <button type="button" onclick="saveGroupForm()" class="flex-1 py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs shadow-md">
-              ${editG ? 'Update Group & Sync Dropbox' : 'Add Group & Sync Dropbox'}
-            </button>
-          </div>
+          <button type="button" onclick="saveGroupForm()" class="w-full py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs">${editG ? 'Update Group' : 'Add Group'}</button>
         </div>
-        <div class="space-y-2.5">
-          <h4 class="text-xs font-extrabold uppercase tracking-wider text-slate-500 px-1">Farm Groups (${appState.groups.length})</h4>
-          ${appState.groups.map(g => {
-            const count = getHousesByGroup(g.id).length;
-            return `
-              <div class="bg-white rounded-2xl p-3.5 border border-rose-100 flex items-center justify-between">
-                <div>
-                  <div class="flex items-center gap-2">
-                    <span class="font-extrabold text-sm text-slate-900">${g.name}</span>
-                    <span class="px-2 py-0.5 rounded-md bg-rose-100 text-[#9f1239] text-[10px] font-extrabold">${g.code}</span>
-                  </div>
-                  <p class="text-xs text-slate-500 mt-0.5">${count} Houses • Cycle ${g.cycleNumber} (${g.batchDays} Days)</p>
-                </div>
-                <div class="flex items-center gap-1.5">
-                  <button type="button" onclick="startEditGroup('${g.id}')" class="p-2 rounded-xl bg-rose-50 text-[#9f1239]"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>
-                  ${appState.groups.length > 1 ? `<button type="button" onclick="deleteGroup('${g.id}')" class="p-2 rounded-xl bg-red-50 text-red-600"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>` : ''}
-                </div>
-              </div>
-            `;
-          }).join('')}
+        <div class="space-y-2">
+          ${appState.groups.map(g => `<div class="bg-white rounded-2xl p-3 border border-rose-100 flex items-center justify-between text-xs"><strong>${g.name} (${g.code})</strong><button type="button" onclick="editingGroupId='${g.id}'; renderApp();" class="px-3 py-1 rounded-lg bg-rose-50 text-[#9f1239] font-bold">Edit</button></div>`).join('')}
         </div>
       `;
     }
-
-    function startEditGroup(gid) { editingGroupId = gid; renderApp(); }
-    function cancelEditGroup() { editingGroupId = null; renderApp(); }
 
     async function saveGroupForm() {
       const name = document.getElementById('group-form-name').value.trim().toUpperCase();
       const code = document.getElementById('group-form-code').value.trim().toUpperCase() || 'MIV';
       if (!name) { showToast('Enter a Group Name', true); return; }
-
       if (editingGroupId) {
         const g = getGroupById(editingGroupId);
         if (g) { g.name = name; g.code = code; }
@@ -2344,97 +2068,37 @@
       } else {
         appState.groups.push({ id: 'grp-' + Date.now(), name, code, cycleNumber: 76, batchDays: 60, cycleStartDate: getTodayDateStr() });
       }
-      appState.updatedAt = nextTimestamp();
       renderApp();
       await saveAndSync(true, 'Farm group updated & synced');
     }
 
-    async function deleteGroup(gid) {
-      appState.groups = appState.groups.filter(g => g.id !== gid);
-      appState.houses = appState.houses.filter(h => h.groupId !== gid);
-      appState.updatedAt = nextTimestamp();
-      renderApp();
-      await saveAndSync(true, 'Group removed & synced');
-    }
-
-    // -------------------------------------------------------------------------
-    // ADMIN TAB D: CYCLE & PIN SETTINGS
-    // -------------------------------------------------------------------------
     function renderAdminCycleAndPinTab() {
       const targetGroup = getGroupById(adminCycleGroupId) || appState.groups[0];
       return `
-        <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-4">
-          <div class="flex items-center justify-between">
-            <h3 class="font-extrabold text-base text-slate-900">Cycle Settings by Group</h3>
-            <span class="px-2.5 py-0.5 rounded-full bg-rose-100 text-[#9f1239] text-[11px] font-extrabold">Per-Group</span>
+        <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3">
+          <h3 class="font-extrabold text-base text-slate-900">Cycle Settings by Group</h3>
+          <select onchange="adminCycleGroupId = this.value; renderApp();" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold">
+            ${appState.groups.map(g => `<option value="${g.id}" ${g.id === targetGroup?.id ? 'selected' : ''}>${g.name} — Cycle ${g.cycleNumber}</option>`).join('')}
+          </select>
+          <div class="grid grid-cols-2 gap-2">
+            <input id="cycle-num-input" type="number" min="1" value="${targetGroup.cycleNumber}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+            <input id="cycle-days-input" type="number" min="1" value="${targetGroup.batchDays}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
           </div>
-          <div>
-            <label class="block text-xs font-bold text-slate-600 mb-1.5">Select Farm Group to Configure</label>
-            <select onchange="handleAdminCycleGroupChange(this.value)" class="w-full px-3.5 py-3 rounded-2xl border border-rose-200 text-xs font-extrabold text-slate-900 bg-rose-50/40">
-              ${appState.groups.map(g => `<option value="${g.id}" ${g.id === targetGroup?.id ? 'selected' : ''}>${g.name} (${g.code}) — Cycle ${g.cycleNumber}</option>`).join('')}
-            </select>
-          </div>
-          ${targetGroup ? `
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block text-xs font-bold text-slate-600 mb-1">Cycle Number</label>
-                <input id="cycle-num-input" type="number" min="1" value="${targetGroup.cycleNumber}"
-                  class="w-full px-4 py-3 rounded-2xl border border-rose-200 text-sm font-extrabold text-slate-900" />
-              </div>
-              <div>
-                <label class="block text-xs font-bold text-slate-600 mb-1">Batch Days</label>
-                <input id="cycle-days-input" type="number" min="1" value="${targetGroup.batchDays}"
-                  class="w-full px-4 py-3 rounded-2xl border border-rose-200 text-sm font-extrabold text-slate-900" />
-              </div>
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-600 mb-1">Cycle Start Date (${targetGroup.name})</label>
-              <input id="cycle-date-input" type="date" value="${targetGroup.cycleStartDate}"
-                class="w-full px-4 py-3 rounded-2xl border border-rose-200 text-sm font-extrabold text-slate-900" />
-            </div>
-            <button type="button" onclick="saveGroupCycleSettings()" class="w-full py-3.5 rounded-2xl bg-[#9f1239] hover:bg-[#881337] text-white font-extrabold text-xs shadow-md transition">
-              Save ${targetGroup.name} Cycle Settings & Sync Dropbox
-            </button>
-          ` : ''}
+          <input id="cycle-date-input" type="date" value="${targetGroup.cycleStartDate}" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-extrabold" />
+          <button type="button" onclick="saveGroupCycleSettings()" class="w-full py-3 rounded-2xl bg-[#9f1239] text-white font-extrabold text-xs">Save Cycle Settings & Sync</button>
         </div>
 
-        <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3.5">
-          <div class="flex items-center gap-2">
-            <div class="w-8 h-8 rounded-xl bg-rose-100 text-[#9f1239] flex items-center justify-center">
-              <i data-lucide="key-round" class="w-4 h-4"></i>
-            </div>
-            <div>
-              <h3 class="font-extrabold text-base text-slate-900">PIN Security Settings</h3>
-              <p class="text-[11px] text-slate-500">Protects Farm Manager & My Logs Amend/Delete</p>
-            </div>
+        <div class="bg-white rounded-3xl p-4 border border-rose-100 shadow-sm space-y-3">
+          <h3 class="font-extrabold text-base text-slate-900">PIN Security Settings</h3>
+          <input id="pin-current-input" type="password" placeholder="Current PIN" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-bold" />
+          <div class="grid grid-cols-2 gap-2">
+            <input id="pin-new-input" type="password" placeholder="New PIN" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-bold" />
+            <input id="pin-confirm-input" type="password" placeholder="Confirm PIN" class="w-full px-3 py-2.5 rounded-xl border border-rose-200 text-xs font-bold" />
           </div>
-          <div class="space-y-2.5">
-            <div>
-              <label class="block text-xs font-bold text-slate-600 mb-1">Current Security PIN</label>
-              <input id="pin-current-input" type="password" inputmode="numeric" maxlength="8" placeholder="Enter current PIN"
-                class="w-full px-3.5 py-2.5 rounded-xl border border-rose-200 text-sm font-bold" />
-            </div>
-            <div class="grid grid-cols-2 gap-2.5">
-              <div>
-                <label class="block text-xs font-bold text-slate-600 mb-1">New PIN (4-8 digits)</label>
-                <input id="pin-new-input" type="password" inputmode="numeric" maxlength="8" placeholder="New PIN"
-                  class="w-full px-3.5 py-2.5 rounded-xl border border-rose-200 text-sm font-bold" />
-              </div>
-              <div>
-                <label class="block text-xs font-bold text-slate-600 mb-1">Confirm New PIN</label>
-                <input id="pin-confirm-input" type="password" inputmode="numeric" maxlength="8" placeholder="Confirm PIN"
-                  class="w-full px-3.5 py-2.5 rounded-xl border border-rose-200 text-sm font-bold" />
-              </div>
-            </div>
-          </div>
-          <button type="button" onclick="updateSecurityPin()" class="w-full py-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs shadow-md transition">
-            Update Security PIN & Sync Dropbox
-          </button>
+          <button type="button" onclick="updateSecurityPin()" class="w-full py-3 rounded-2xl bg-slate-900 text-white font-extrabold text-xs">Update Security PIN</button>
         </div>
       `;
     }
-
-    function handleAdminCycleGroupChange(gid) { adminCycleGroupId = gid; renderApp(); }
 
     async function saveGroupCycleSettings() {
       const grp = getGroupById(adminCycleGroupId);
@@ -2442,7 +2106,6 @@
       grp.cycleNumber = Math.max(1, parseInt(document.getElementById('cycle-num-input').value || '1', 10));
       grp.batchDays = Math.max(1, parseInt(document.getElementById('cycle-days-input').value || '60', 10));
       grp.cycleStartDate = document.getElementById('cycle-date-input').value || grp.cycleStartDate;
-      appState.updatedAt = nextTimestamp();
       renderApp();
       await saveAndSync(true, `${grp.name} Cycle ${grp.cycleNumber} saved & synced`);
     }
@@ -2455,7 +2118,6 @@
       if (!/^\d{4,8}$/.test(next)) { showToast('New PIN must be 4 to 8 digits', true); return; }
       if (next !== conf) { showToast('New PIN and confirmation do not match', true); return; }
       appState.pin = next;
-      appState.updatedAt = nextTimestamp();
       document.getElementById('pin-current-input').value = '';
       document.getElementById('pin-new-input').value = '';
       document.getElementById('pin-confirm-input').value = '';
@@ -2475,7 +2137,6 @@
         ? (lastSyncTime ? `Connected • Last synced at ${lastSyncTime}` : 'Credentials configured • Ready to sync /data/mortality.json')
         : 'Local cache active. Enter token to enable cloud sync.';
       document.getElementById('dropbox-modal').classList.remove('hidden');
-      lucide.createIcons();
     }
 
     function closeDropboxModal() {
@@ -2502,123 +2163,6 @@
 
       closeDropboxModal();
       await saveAndSync(true, hasDropboxCredentials() ? 'Dropbox connected & /data/mortality.json synced' : 'Dropbox credentials cleared');
-    }
-
-    function copyOneTapSyncLink() {
-      const rt = document.getElementById('dropbox-refresh-token-input').value.trim() || dropboxRefreshToken;
-      const ak = document.getElementById('dropbox-app-key-input').value.trim() || dropboxAppKey;
-      const as = document.getElementById('dropbox-app-secret-input').value.trim() || dropboxAppSecret;
-      const tk = document.getElementById('dropbox-token-input').value.trim() || dropboxToken;
-
-      if (!tk && !(rt && ak && as)) {
-        showToast('Enter Refresh Token + App Key/Secret or Access Token first', true);
-        return;
-      }
-
-      const params = new URLSearchParams();
-      if (rt && ak && as) {
-        params.set('dbx_rt', rt);
-        params.set('dbx_ak', ak);
-        params.set('dbx_as', as);
-      }
-      if (tk) params.set('dbx_tk', tk);
-
-      const baseUrl = window.location.href.split('#')[0].split('?')[0];
-      const syncUrl = `${baseUrl}#${params.toString()}`;
-
-      const ta = document.createElement('textarea');
-      ta.value = syncUrl;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      showToast('1-Tap New Device Sync Link copied!');
-    }
-
-    function applySyncLinkFromHash() {
-      try {
-        const hash = window.location.hash ? window.location.hash.slice(1) : '';
-        if (!hash || (!hash.includes('dbx_rt=') && !hash.includes('dbx_tk='))) return;
-        const params = new URLSearchParams(hash);
-        const rt = params.get('dbx_rt') || '';
-        const ak = params.get('dbx_ak') || '';
-        const as = params.get('dbx_as') || '';
-        const tk = params.get('dbx_tk') || '';
-        if (rt && ak && as) {
-          dropboxRefreshToken = rt;
-          dropboxAppKey = ak;
-          dropboxAppSecret = as;
-          localStorage.setItem(REFRESH_TOKEN_KEY, rt);
-          localStorage.setItem(APP_KEY_STORAGE, ak);
-          localStorage.setItem(APP_SECRET_STORAGE, as);
-        }
-        if (tk) {
-          dropboxToken = tk;
-          localStorage.setItem(TOKEN_KEY, tk);
-        }
-        history.replaceState(null, '', window.location.pathname + window.location.search);
-        showToast('New device linked to Dropbox Sync v2!');
-      } catch (e) {
-        console.warn('Could not parse sync link hash:', e);
-      }
-    }
-
-    // =========================================================================
-    // BOOTSTRAP
-    // =========================================================================
-    // PWA MANIFEST & SERVICE WORKER STUB (STANDALONE / TWA)
-    // =========================================================================
-    function initPwaManifestAndServiceWorker() {
-      try {
-        const origin = window.location.origin;
-        const iconUrl = new URL('MORTALITY ICON.jpg', window.location.href).href;
-        const manifest = {
-          name: 'MIV Mortality & Weight',
-          short_name: 'MIV Farm',
-          start_url: origin + '/',
-          scope: origin + '/',
-          display: 'standalone',
-          display_override: ['standalone', 'fullscreen'],
-          background_color: '#881337',
-          theme_color: '#881337',
-          icons: [
-            {
-              src: iconUrl,
-              sizes: '192x192',
-              type: 'image/jpeg',
-              purpose: 'any maskable'
-            },
-            {
-              src: iconUrl,
-              sizes: '512x512',
-              type: 'image/jpeg',
-              purpose: 'any maskable'
-            }
-          ]
-        };
-        const manifestBlob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
-        const manifestUrl = URL.createObjectURL(manifestBlob);
-        let link = document.querySelector('link[rel="manifest"]');
-        if (!link) {
-          link = document.createElement('link');
-          link.rel = 'manifest';
-          document.head.appendChild(link);
-        }
-        link.href = manifestUrl;
-
-        if ('serviceWorker' in navigator) {
-          const swCode = `
-            self.addEventListener('install', (e) => self.skipWaiting());
-            self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
-            self.addEventListener('fetch', (e) => {});
-          `;
-          const swBlob = new Blob([swCode], { type: 'application/javascript' });
-          const swUrl = URL.createObjectURL(swBlob);
-          navigator.serviceWorker.register(swUrl).catch(() => {});
-        }
-      } catch (err) {
-        console.warn('PWA init skipped:', err);
-      }
     }
 
     // =========================================================================
